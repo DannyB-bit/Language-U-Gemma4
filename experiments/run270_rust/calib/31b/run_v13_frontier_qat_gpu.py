@@ -12,21 +12,21 @@ Five integrated training upgrades over V12.5:
      offset math/science (`gsm8k[1200:]`, `sciq[1200:]`), code (`mbpp` test/val/prompt),
      and fresh COCO images (`val[136:340]`), strictly vetted by Rule-2 holdout 4-gram checks
      while anchoring `perm_pi` to V12.5's Stage-1 permutation (`cos >= 0.975` fail-closed).
-  2. Teacher-Fitted Core Int8 Low-Rank Expansion (+3.84 MiB inside <= 6.274 GiB):
-     Fits rank-8 INT8 ALS adapters on `mlp.down_proj` for all 15 unadapted Cognitive Core
-     layers (`20..55`) plus fragile layers `[0, 1]` (LoRA zero-init fallback when ALS rejects).
-  3. Discrete Bitplane Hysteresis STE QAT + Mixed KL+CE Loss at Smooth Low LR (`3.5e-5`):
-     Accumulates normalized E2E gradients per element in int8 hysteresis buffers on Core
-     MLPs + L0..L3 `down_proj`, executes bounded trust-region bitplane transitions via
-     exact bit-packing (`pack_units_to_planes`), and rolls back any flip hurting val objective.
-  4. Joint Vision-LM Grounding (`embed_vision.embedding_projection.weight` + 3-bit H64 STE):
-     Tunes the 6.2M Vision->LM projection directly through the finalized 60-layer Student LM
-     on fresh COCO image-caption pairs using a forward-hook capture of pooled pre-proj inputs.
-  5. Full-Pool 4-Step EAGLE-3 Assistant (`1600` steps, Q4/Q2) + `CRTR`/`HeadCRTR` + `C8DB` + `BHDR-256`.
+  2. Teacher-Fitted Core Int8 Low-Rank Expansion (+2.09 MiB at r=4 inside <= 6.274 GiB):
+     Fits rank-4 INT8 ALS adapters on `mlp.down_proj` for all 15 unadapted Cognitive Core
+     layers (`20..55`) plus fragile layers `[0, 1]` (preserving ~1.7 MiB Pi 4 memory margin).
+  3. Smooth E2E QAT (`3.5e-5`, KL + Teacher-Top1 CE) + Apples-to-Apples Fixed Anchor Val:
+     Evaluates both V13's multi-domain val set and V12/V12.5's held-out Stage-1 anchor cleanly,
+     with optional `--enable-bitplane-ste` trust-region hysteresis flips behind an experiment flag.
+  4. Optional Joint Vision-LM Grounding (`--vis-steps N`, 3-bit H64 STE, relative hook tolerance):
+     Tunes `embed_vision.embedding_projection.weight` through the finalized 60-layer Student LM.
+  5. Supports `--mode full|assistant-only|e2e-only`: Fast 1-2 CU Assistant-only (`1600`-step 4-step
+     rollout Q4/Q2 + `BHDR-256` `5000`-step + CRTR/C8DB) or full upgraded run.
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import ctypes
 import gc
 import json
@@ -89,6 +89,7 @@ OUT_REPORT = OUT_DIR / "v13_report.json"
 
 V13_BLOCK_SIZE = v12.V12_BLOCK_SIZE
 V13_EARLY_LAYER = v12.V12_EARLY_LAYER
+V13_CORE_LR_RANK = 4
 V13_ALS_DOWN_LAYERS = frozenset({0, 1}) | (v12.V12_COGNITIVE_CORE_LAYERS - {59})
 V13_FLIP_MLP_CORE_LAYERS = v12.V12_COGNITIVE_CORE_LAYERS
 V13_FLIP_EARLY_DOWN_LAYERS = frozenset({0, 1, 2, 3})
@@ -98,11 +99,13 @@ _GAUSS3_LV = (-7.430, -5.430, -3.270, -1.270, 1.270, 3.270, 5.430, 7.430)
 _GAUSS3_MID = (-6.430, -4.350, -2.270, 0.0, 2.270, 4.350, 6.430)
 
 
-def get_v13_proj_spec(l_idx: int, pname: str, is_full: Optional[bool] = None) -> Tuple[int, int, int, bool, bool]:
-    """V13 projection quantization + INT8 low-rank spec keeping size below V10."""
+def get_v13_proj_spec(
+    l_idx: int, pname: str, is_full: Optional[bool] = None, lr_rank: int = V13_CORE_LR_RANK
+) -> Tuple[int, int, int, bool, bool]:
+    """V13 projection quantization + INT8 low-rank spec keeping size safely below Pi 4 ceiling."""
     mode, bsz, lrr, is_rm, is_cb = v12.get_v12_proj_spec(l_idx, pname, is_full)
-    if pname == "mlp.down_proj" and l_idx in V13_ALS_DOWN_LAYERS and lrr == 0:
-        return (mode, bsz, 8, is_rm, is_cb)
+    if pname == "mlp.down_proj" and l_idx in V13_ALS_DOWN_LAYERS and lrr == 0 and lr_rank > 0:
+        return (mode, bsz, int(lr_rank), is_rm, is_cb)
     return (mode, bsz, lrr, is_rm, is_cb)
 
 
@@ -118,6 +121,7 @@ def compute_v13_budget_bytes(
     hd_f: int = 512,
     ff: int = v12.V12_FF,
     vision_bytes: int = 237_253_152,
+    lr_rank: int = V13_CORE_LR_RANK,
 ) -> Dict[str, object]:
     """Exact byte census verifying V13 stays strictly below V10's `.t16c` footprint."""
     embed_b = p3.expected_tile16_bytes(vocab_size, d_mod, V13_BLOCK_SIZE, 3, False) + 256
@@ -137,7 +141,7 @@ def compute_v13_budget_bytes(
         if not is_f:
             attn_shapes.append(("self_attn.v_proj", kv_dim, d_mod))
         for pn, do, di in attn_shapes:
-            mode, bsz, lrr, _, _ = get_v13_proj_spec(l_idx, pn, is_f)
+            mode, bsz, lrr, _, _ = get_v13_proj_spec(l_idx, pn, is_f, lr_rank=lr_rank)
             nb, asym = p3.MODE_TO_T16C[mode]
             if mode == 1:
                 tern5_cnt += 1
@@ -147,7 +151,7 @@ def compute_v13_budget_bytes(
             if lrr > 0:
                 lr_b += do * 4 + lrr * 4 + do * lrr + lrr * di
 
-        m_down = get_v13_proj_spec(l_idx, "mlp.down_proj", is_f)[0]
+        m_down = get_v13_proj_spec(l_idx, "mlp.down_proj", is_f, lr_rank=lr_rank)[0]
         if l_idx in v12.V12_COGNITIVE_CORE_LAYERS and (p3.MODE_TO_T16C[m_down][0] & 0x1F) < 2:
             unprotected_cores.append(l_idx)
 
@@ -156,7 +160,7 @@ def compute_v13_budget_bytes(
             ("mlp.up_proj", ff, d_mod),
             ("mlp.down_proj", d_mod, ff),
         ):
-            mode, bsz, lrr, _, _ = get_v13_proj_spec(l_idx, pn, is_f)
+            mode, bsz, lrr, _, _ = get_v13_proj_spec(l_idx, pn, is_f, lr_rank=lr_rank)
             _, _, lrr12, _, _ = v12.get_v12_proj_spec(l_idx, pn, is_f)
             if lrr > lrr12:
                 added_lr_cnt += 1
@@ -707,6 +711,8 @@ def prepare_v13_corpus_vlm_and_teacher(
     max_text_seq: int = 1280,
     max_vlm_seq: int = 160,
     fit_als_lr: bool = True,
+    lr_rank: int = V13_CORE_LR_RANK,
+    anchor_bundle: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
     """Build fresh V13 corpus + fresh COCO VLM pre-proj cache, run 60L Teacher, and fit ALS Core LR."""
     from datasets import load_dataset
@@ -782,6 +788,15 @@ def prepare_v13_corpus_vlm_and_teacher(
     all_ans_mask = np.concatenate([txt_ans, np.array(vlm_masks, dtype=bool)], axis=0)
     N_TEXT_SEQ = int(txt_ids.shape[0])
     N_VLM_SEQ = len(vlm_seqs)
+    N_ANCHOR_SEQ = 0
+    if anchor_bundle is not None and len(anchor_bundle["seq_ids"]) > 0:
+        a_ids = np.asarray(anchor_bundle["seq_ids"], dtype=np.int64)
+        a_nxt = np.asarray(anchor_bundle["seq_nxt"], dtype=np.int64)
+        a_msk = np.asarray(anchor_bundle["ans_mask"], dtype=bool)
+        all_seq_ids = np.concatenate([all_seq_ids, a_ids], axis=0)
+        all_seq_nxt = np.concatenate([all_seq_nxt, a_nxt], axis=0)
+        all_ans_mask = np.concatenate([all_ans_mask, a_msk], axis=0)
+        N_ANCHOR_SEQ = int(a_ids.shape[0])
     N_SEQ = int(all_seq_ids.shape[0])
 
     # Load BF16 Vision Tower + Multimodal Embedder & capture exact pre-projection features
@@ -826,7 +841,8 @@ def prepare_v13_corpus_vlm_and_teacher(
             assert pre_v.shape[0] <= 16 and pre_v.shape[1] == vis_pre_proj_all.shape[2]
             if vi == 0:
                 chk = (F.linear(pre_v.float(), w_mm_orig) - vm.float()).abs().max().item()
-                assert chk < 2e-2, f"Vision embedding_projection hook parity failed: max_diff={chk:.4f}"
+                scale_ref = max(float(vm.float().abs().amax().item()), 1.0)
+                assert chk <= 0.05 * scale_ref, f"Vision embedding_projection hook parity failed: max_diff={chk:.4f}, scale_ref={scale_ref:.4f}"
             vis_pre_proj_all[vi, : pre_v.shape[0]] = pre_v.to(torch.float16).cpu()
             vm_perm = vm.cpu().to(torch.float16)[:, perm_pi]
             pos_m = torch.from_numpy(all_seq_ids[si] == soft_tok)
@@ -834,6 +850,10 @@ def prepare_v13_corpus_vlm_and_teacher(
             idx_m = torch.nonzero(pos_m, as_tuple=False).squeeze(1)[:take]
             vlm_slot_indices[vi, :take] = idx_m
             X_teach_perm[si, idx_m] = vm_perm[:take]
+
+    if N_ANCHOR_SEQ > 0 and anchor_bundle is not None:
+        a_xp: torch.Tensor = anchor_bundle["x_teach_perm"]  # type: ignore[assignment]
+        X_teach_perm[N_TEXT_SEQ + N_VLM_SEQ : N_SEQ] = a_xp.to(torch.float16)
 
     hk.remove()
     vis_proj_bf16_perm = mm_embed.embedding_projection.weight.detach().float().cpu()[perm_pi].contiguous()
@@ -914,17 +934,17 @@ def prepare_v13_corpus_vlm_and_teacher(
                     inv_tmp = dp["inv_s"].to(device, dtype=torch.float32) if dp["inv_s"] is not None else None
                     w_base_g = v93._assemble_w_eff(u_tmp, sc_tmp, bi_tmp, inv_tmp, H256_GPU)
                     xv_g = torch.cat(act_sample_chunks, dim=0).to(device)
-                    als_t, _ = v10.fit_v10_als_lr_int8(wd_t.float(), w_base_g, xv_g, lr_rank=8)
+                    als_t, _ = v10.fit_v10_als_lr_int8(wd_t.float(), w_base_g, xv_g, lr_rank=lr_rank)
                     if als_t is not None:
                         su_n, sv_n, ui8_n, vi8_n = als_t
                         dp["u_lr"] = torch.from_numpy(ui8_n.astype(np.float32)) * torch.from_numpy(su_n).unsqueeze(1)
                         dp["v_lr"] = torch.from_numpy(vi8_n.astype(np.float32)) * torch.from_numpy(sv_n).unsqueeze(1)
                         als_fitted += 1
                     else:
-                        # Exact zero-perturbation LoRA fallback (`U=0, V=orth*1e-3`) so step-1 E2E grads flow cleanly
+                        # Exact zero-perturbation LoRA fallback (`U=0, V=randn*1e-3`) so step-1 E2E grads flow cleanly
                         torch.manual_seed(1300 + l_idx)
-                        dp["u_lr"] = torch.zeros((do_p, 8), dtype=torch.float32)
-                        dp["v_lr"] = torch.randn((8, di_p), dtype=torch.float32) * 1e-3
+                        dp["u_lr"] = torch.zeros((do_p, lr_rank), dtype=torch.float32)
+                        dp["v_lr"] = torch.randn((lr_rank, di_p), dtype=torch.float32) * 1e-3
                         als_zero_fallback += 1
                     del u_tmp, sc_tmp, bi_tmp, inv_tmp, w_base_g, xv_g, bits_tmp, lvs_tmp
                 else:
@@ -960,6 +980,7 @@ def prepare_v13_corpus_vlm_and_teacher(
         "all_ans_mask": all_ans_mask,
         "N_TEXT_SEQ": N_TEXT_SEQ,
         "N_VLM_SEQ": N_VLM_SEQ,
+        "N_ANCHOR_SEQ": N_ANCHOR_SEQ,
         "N_SEQ": N_SEQ,
         "domain_counts": dom_counts,
         "X_teach_perm": X_teach_perm,
@@ -1026,9 +1047,14 @@ def run_stage2_5_v13_e2e_bitplane(
     micro_bs: int = 8,
     grad_accum: int = 2,
     lr_base: float = 3.5e-5,
-    enable_bitplane_ste: bool = True,
+    ce_target: str = "teacher_top1",
+    ce_weight: float = 0.08,
+    anchor_seq_ids: Optional[torch.Tensor] = None,
+    enable_bitplane_ste: bool = False,
 ) -> Dict[str, object]:
-    """Smooth low-LR E2E QAT with KL+CE loss and bounded Bitplane Hysteresis STE flips."""
+    """Smooth low-LR E2E QAT with KL + Teacher-Top1 CE and fixed Stage-1 Anchor evaluation."""
+    if e2e_steps <= 0:
+        return {"skipped": True, "e2e_steps": 0}
     NH = int(ctx["NH"])
     NKV_S = int(ctx["NKV_S"])
     NKV_F = int(ctx["NKV_F"])
@@ -1156,12 +1182,12 @@ def run_stage2_5_v13_e2e_bitplane(
                 h_early = h
         return h, h_early
 
-    def _eval_val(bs_eval: int) -> Tuple[float, float, float, float, float]:
+    def _eval_split(split_ids: torch.Tensor, bs_eval: int) -> Tuple[float, float, float, float, float]:
         kl_list, kl_sp_list, kl_e_list, cos_list = [], [], [], []
         top1_hits = top1_tot = 0
         with torch.no_grad():
-            for i0 in range(0, int(va_seq_ids.numel()), bs_eval):
-                sl = va_seq_ids[i0 : i0 + bs_eval]
+            for i0 in range(0, int(split_ids.numel()), bs_eval):
+                sl = split_ids[i0 : i0 + bs_eval]
                 xb = X_stud_0[sl].to(device=device, dtype=torch.float32, non_blocking=True)
                 xt = X_teach_l59[sl].to(device=device, dtype=torch.float32, non_blocking=True)
                 t_id = top_ids_cpu[sl].to(device=device, dtype=torch.long, non_blocking=True)
@@ -1197,6 +1223,9 @@ def run_stage2_5_v13_e2e_bitplane(
             float(top1_hits) / float(max(top1_tot, 1)),
         )
 
+    def _eval_val(bs_eval: int) -> Tuple[float, float, float, float, float]:
+        return _eval_split(va_seq_ids, bs_eval)
+
     def _snapshot_best() -> Tuple[Dict[int, torch.Tensor], Dict[Tuple[int, str], torch.Tensor]]:
         p_snap = {id(p): p.detach().cpu().clone() for p in (sc_params + lr_params + norm_params)}
         pl_snap = {
@@ -1220,9 +1249,15 @@ def run_stage2_5_v13_e2e_bitplane(
     cur_acc = grad_accum
     eval_bs_cap = 4 if (device.type == "cuda" and gpu_vram_gb < 20.0) else 8
     kl_before, kl_sp_before, kl_e_before, cos_before, top1_before = _eval_val(min(eval_bs_cap, cur_mbs))
+    has_anchor = (anchor_seq_ids is not None) and (int(anchor_seq_ids.numel()) > 0)
+    ak0 = asp0 = at1_0 = None
+    if has_anchor:
+        assert anchor_seq_ids is not None
+        ak0, asp0, _, _, at1_0 = _eval_split(anchor_seq_ids, min(eval_bs_cap, cur_mbs))
     print(
         f"[V13 Stage 2.5 Baseline (Fresh Corpus)] dense_kl={kl_before:.4f} | cca_tier2_kl={kl_sp_before:.4f} | "
         f"l29_kl={kl_e_before:.4f} | l59_cos={cos_before:.5f} | top1={top1_before*100:.2f}% | "
+        f"anchor_kl={f'{ak0:.4f}' if ak0 is not None else 'n/a'} | ce_target={ce_target} | "
         f"vote_ram={vote_bytes/(1024**3):.2f} GiB | mbs={cur_mbs}x{cur_acc}",
         flush=True,
     )
@@ -1271,11 +1306,12 @@ def run_stage2_5_v13_e2e_bitplane(
                     hn = _to_emb_dt(rmsn_gpu(hs, fn_param))
                     lgs = SOFTCAP * torch.tanh((hn @ emb_gpu.T).float() / SOFTCAP)
                     kl = v93.compute_topk_kl_loss(lgs, t_id, t_pr, tw)
-                    ce_ans = F.cross_entropy(lgs[ans_m].float(), nxt_t[ans_m]) if ans_m.any() else lgs.new_zeros(())
+                    ce_tgt = t_id[:, :, 0] if ce_target == "teacher_top1" else nxt_t
+                    ce_ans = F.cross_entropy(lgs[ans_m].float(), ce_tgt[ans_m]) if ans_m.any() else lgs.new_zeros(())
                     cos_l = 1.0 - F.cosine_similarity(
                         hs.reshape(-1, hs.shape[-1]), xt.reshape(-1, xt.shape[-1]), dim=-1
                     ).mean()
-                    loss_sub = kl + 0.12 * ce_ans + 0.25 * cos_l
+                    loss_sub = kl + ce_weight * ce_ans + 0.25 * cos_l
                     if he is not None:
                         hne = _to_emb_dt(rmsn_gpu(he, early_fn_param))
                         lg_e = SOFTCAP * torch.tanh((hne @ emb_gpu.T).float() / SOFTCAP)
@@ -1352,6 +1388,15 @@ def run_stage2_5_v13_e2e_bitplane(
 
     _restore_best(best_snap)
     kl_after, kl_sp_after, kl_e_after, cos_after, top1_after = _eval_val(min(eval_bs_cap, cur_mbs))
+    ak1 = asp1 = at1_1 = None
+    if has_anchor:
+        assert anchor_seq_ids is not None
+        ak1, asp1, _, _, at1_1 = _eval_split(anchor_seq_ids, min(eval_bs_cap, cur_mbs))
+        print(
+            f"[V13 Stage-1 Anchor Parity (Untouched)] dense_kl: {ak0:.4f}->{ak1:.4f} | "
+            f"cca_tier2_kl: {asp0:.4f}->{asp1:.4f} | top1: {at1_0*100:.2f}%->{at1_1*100:.2f}%",
+            flush=True,
+        )
     for lyr in e2e_layers:
         for p in lyr["projs"].values():
             p["flip_votes"] = None
@@ -1368,6 +1413,8 @@ def run_stage2_5_v13_e2e_bitplane(
     return {
         "e2e_steps": e2e_steps,
         "lr_base": lr_base,
+        "ce_target": ce_target,
+        "ce_weight": ce_weight,
         "val_kl_before": round(kl_before, 4),
         "val_kl_after": round(kl_after, 4),
         "val_cca_tier2_kl_before": round(kl_sp_before, 4),
@@ -1377,6 +1424,12 @@ def run_stage2_5_v13_e2e_bitplane(
         "l59_cos_after": round(cos_after, 5),
         "top1_agree_before": round(top1_before, 4),
         "top1_agree_after": round(top1_after, 4),
+        "anchor_kl_before": round(ak0, 4) if ak0 is not None else None,
+        "anchor_kl_after": round(ak1, 4) if ak1 is not None else None,
+        "anchor_cca_tier2_kl_before": round(asp0, 4) if asp0 is not None else None,
+        "anchor_cca_tier2_kl_after": round(asp1, 4) if asp1 is not None else None,
+        "anchor_top1_before": round(at1_0, 4) if at1_0 is not None else None,
+        "anchor_top1_after": round(at1_1, 4) if at1_1 is not None else None,
         "bitplane_flips_kept": flips_kept_total,
         "bitplane_flips_reverted_rounds": flips_reverted_rounds,
         "e2e_elapsed_s": round(time.perf_counter() - t0_e2e, 2),
@@ -1591,24 +1644,42 @@ def _offload_e2e_layers_cpu(e2e_layers: List[dict]) -> None:
 
 def run_v13_pipeline(
     *,
+    mode: str = "full",
     init_t16c: Path = DEFAULT_INIT_T16C,
     e2e_steps: int = 180,
-    vis_steps: int = 100,
+    vis_steps: int = 0,
     ast_steps: int = 1600,
     bhdr_steps: int = 5000,
     micro_bs: int = 8,
     grad_accum: int = 2,
     lr_base: float = 3.5e-5,
-    enable_bitplane_ste: bool = True,
+    lr_rank: int = V13_CORE_LR_RANK,
+    ce_target: str = "teacher_top1",
+    ce_weight: float = 0.08,
+    enable_bitplane_ste: bool = False,
 ) -> Dict[str, object]:
-    """Execute full V13 Frontier QAT pipeline from V12/V12.5 `.t16c` to Drive SHA-256 verification."""
+    """Execute V13 Frontier QAT (`full`, `assistant-only`, or `e2e-only`) with SHA-256 verification."""
     from huggingface_hub import snapshot_download
     from safetensors import safe_open
     from safetensors.torch import save_file as st_save_file
 
     t0_all = time.perf_counter()
+    if mode not in ("full", "assistant-only", "e2e-only"):
+        raise ValueError(f"Unsupported mode={mode!r}; expected 'full', 'assistant-only', or 'e2e-only'")
     if not init_t16c.is_file():
         raise FileNotFoundError(f"Missing --init-t16c checkpoint artifact: {init_t16c}")
+
+    if mode == "assistant-only":
+        e2e_steps = 0
+        vis_steps = 0
+        fit_als = False
+    elif mode == "e2e-only":
+        ast_steps = 0
+        bhdr_steps = 0
+        fit_als = lr_rank > 0
+    else:
+        fit_als = lr_rank > 0
+    write_t16c = (e2e_steps > 0) or (vis_steps > 0) or fit_als
 
     assert torch.cuda.is_available(), "CUDA GPU required for V13 pipeline"
     device = torch.device("cuda")
@@ -1624,11 +1695,11 @@ def run_v13_pipeline(
     if DRIVE_DIR is not None:
         DRIVE_DIR.mkdir(parents=True, exist_ok=True)
 
-    bgt = compute_v13_budget_bytes()
+    bgt = compute_v13_budget_bytes(lr_rank=(lr_rank if fit_als else 0))
     assert int(bgt["total_t16c_bytes"]) <= MAX_V13_T16C_BYTES, f"V13 budget {bgt['total_t16c_bytes']} > {MAX_V13_T16C_BYTES}"
     print(
-        f"[V13 Start] GPU={gpu_name} ({gpu_vram_gb:.1f} GiB) | init={init_t16c.name} | "
-        f"e2e_steps={e2e_steps} (lr={lr_base:.1e}, ste_flips={enable_bitplane_ste}) | "
+        f"[V13 Start] mode={mode} | GPU={gpu_name} ({gpu_vram_gb:.1f} GiB) | init={init_t16c.name} | "
+        f"e2e_steps={e2e_steps} (lr={lr_base:.1e}, lr_rank={lr_rank if fit_als else 0}, ce={ce_target}, ste_flips={enable_bitplane_ste}) | "
         f"vis_steps={vis_steps} | ast_steps={ast_steps} | mbs={micro_bs}x{grad_accum} | "
         f"budget={bgt['total_t16c_gib']} GiB",
         flush=True,
@@ -1675,6 +1746,16 @@ def run_v13_pipeline(
     print(f"  [V13 Perm Anchor Check] tile0_cos={cos_emb0:.5f} tile500_cos={cos_emb500:.5f}", flush=True)
     assert cos_emb0 >= 0.975 and cos_emb500 >= 0.975, f"Permutation mismatch vs {init_t16c.name}: {cos_emb0:.5f}/{cos_emb500:.5f}"
 
+    # Preserve Stage-1 fixed held-out validation anchor (`va_base_idx`) for apples-to-apples comparison
+    n_base_seq = int(st["N_SEQ"])
+    va_base_idx = torch.arange(15, n_base_seq, 16, dtype=torch.long)
+    anchor_bundle = {
+        "seq_ids": st["all_seq_ids"][va_base_idx.numpy()],  # type: ignore[index]
+        "seq_nxt": st["all_seq_nxt"][va_base_idx.numpy()],  # type: ignore[index]
+        "ans_mask": st["all_ans_mask"][va_base_idx.numpy()],  # type: ignore[index]
+        "x_teach_perm": st["X_teach_perm"][va_base_idx].clone(),  # type: ignore[index]
+    }
+
     # Free base corpus tensors from st before building V13 fresh corpus
     st.pop("X_teach_perm", None)
     st.pop("all_seq_ids", None)
@@ -1698,9 +1779,11 @@ def run_v13_pipeline(
         gpu_vram_gb=gpu_vram_gb,
         max_text_seq=1280,
         max_vlm_seq=160,
-        fit_als_lr=True,
+        fit_als_lr=fit_als,
+        lr_rank=lr_rank,
+        anchor_bundle=anchor_bundle,
     )
-    del emb_perm_teach
+    del emb_perm_teach, anchor_bundle
     st.pop("emb_raw", None)
     gc.collect()
     torch.cuda.empty_cache()
@@ -1710,6 +1793,8 @@ def run_v13_pipeline(
     all_ans_mask: np.ndarray = prep["all_ans_mask"]  # type: ignore[assignment]
     N_TEXT_SEQ = int(prep["N_TEXT_SEQ"])
     N_VLM_SEQ = int(prep["N_VLM_SEQ"])
+    N_ANCHOR_SEQ = int(prep["N_ANCHOR_SEQ"])
+    N_TRAIN_POOL = N_TEXT_SEQ + N_VLM_SEQ
     N_SEQ = int(prep["N_SEQ"])
     X_teach_perm: torch.Tensor = prep["X_teach_perm"]  # type: ignore[assignment]
     X_teach_l59: torch.Tensor = prep["X_teach_l59"]  # type: ignore[assignment]
@@ -1722,12 +1807,18 @@ def run_v13_pipeline(
     vis_proj_bf16_perm: torch.Tensor = prep["vis_proj_bf16_perm"]  # type: ignore[assignment]
 
     X_stud_0 = (emb_eff[torch.from_numpy(all_seq_ids)] * ESCALE).to(torch.float16)
-    for si in range(N_TEXT_SEQ, N_SEQ):
+    for si in range(N_TEXT_SEQ, N_TRAIN_POOL):
         pm = torch.from_numpy(all_seq_ids[si] == soft_tok)
         X_stud_0[si, pm] = X_teach_perm[si, pm]
+    if N_ANCHOR_SEQ > 0:
+        for si in range(N_TRAIN_POOL, N_SEQ):
+            pm = torch.from_numpy(all_seq_ids[si] == soft_tok)
+            if pm.any():
+                X_stud_0[si, pm] = X_teach_perm[si, pm]
 
-    va_seq_ids = torch.arange(15, N_SEQ, 16, device="cpu", dtype=torch.long)
-    tr_seq_ids = torch.tensor([i for i in range(N_SEQ) if i % 16 != 15], device="cpu", dtype=torch.long)
+    va_seq_ids = torch.arange(15, N_TRAIN_POOL, 16, device="cpu", dtype=torch.long)
+    tr_seq_ids = torch.tensor([i for i in range(N_TRAIN_POOL) if i % 16 != 15], device="cpu", dtype=torch.long)
+    anchor_seq_ids = torch.arange(N_TRAIN_POOL, N_SEQ, device="cpu", dtype=torch.long) if N_ANCHOR_SEQ > 0 else None
 
     e2e_metrics = run_stage2_5_v13_e2e_bitplane(
         e2e_layers=e2e_layers,
@@ -1756,6 +1847,9 @@ def run_v13_pipeline(
         micro_bs=micro_bs,
         grad_accum=grad_accum,
         lr_base=lr_base,
+        ce_target=ce_target,
+        ce_weight=ce_weight,
+        anchor_seq_ids=anchor_seq_ids,
         enable_bitplane_ste=enable_bitplane_ste,
     )
 
@@ -1844,22 +1938,31 @@ def run_v13_pipeline(
     total_mats = 1 + sum(len(l["projs"]) for l in e2e_layers) + len(vision_mat_recs)
     tmp_t16c = OUT_DIR / (OUT_T16C.name + ".tmp")
     MB_FWD = 32 if gpu_vram_gb >= 20.0 else 16
-    ast_seqs = list(range(N_SEQ))
+    ast_seqs = list(range(N_TRAIN_POOL))
     ast_set = set(ast_seqs)
-    cap_kv58 = {"k_rope": torch.zeros((N_SEQ, NKV_S, v90.V9_SEQ_LEN, HD_S), dtype=torch.float16), "v_norm": torch.zeros((N_SEQ, NKV_S, v90.V9_SEQ_LEN, HD_S), dtype=torch.float16)}
-    cap_kv59 = {"k_rope": torch.zeros((N_SEQ, NKV_F, v90.V9_SEQ_LEN, HD_F), dtype=torch.float16), "v_norm": torch.zeros((N_SEQ, NKV_F, v90.V9_SEQ_LEN, HD_F), dtype=torch.float16)}
+    cap_kv58 = (
+        {"k_rope": torch.zeros((N_TRAIN_POOL, NKV_S, v90.V9_SEQ_LEN, HD_S), dtype=torch.float16), "v_norm": torch.zeros((N_TRAIN_POOL, NKV_S, v90.V9_SEQ_LEN, HD_S), dtype=torch.float16)}
+        if ast_steps > 0
+        else None
+    )
+    cap_kv59 = (
+        {"k_rope": torch.zeros((N_TRAIN_POOL, NKV_F, v90.V9_SEQ_LEN, HD_F), dtype=torch.float16), "v_norm": torch.zeros((N_TRAIN_POOL, NKV_F, v90.V9_SEQ_LEN, HD_F), dtype=torch.float16)}
+        if ast_steps > 0
+        else None
+    )
     crtr_layers, head_crtr_layers, layer_logs = [], [], []
     X_replay = X_stud_0.clone()
 
-    with open(tmp_t16c, "wb") as fp:
-        fp.write(struct.pack("<4s5I", p3.T16C_MAGIC, p3.T16C_VERSION, p3.ARCH_FLAGS, len(all_norms), total_mats, 0))
+    with (open(tmp_t16c, "wb") if write_t16c else nullcontext()) as fp:
         pos = 24
-        for nname, narr in all_norms:
-            nb = nname.encode("utf-8")
-            a32 = np.ascontiguousarray(narr, dtype="<f4").ravel()
-            fp.write(struct.pack("<H", len(nb)) + nb + struct.pack("<I", a32.size) + a32.tobytes())
-            pos += 2 + len(nb) + 4 + a32.size * 4
-        pos = p3._write_mat_record(fp, pos, "model.language_model.embed_tokens.weight", vocab_sz, D_MOD, V13_BLOCK_SIZE, 3 | p3.T16C_GAUSS_BIT, False, True, emb_pb, None, None)
+        if fp is not None:
+            fp.write(struct.pack("<4s5I", p3.T16C_MAGIC, p3.T16C_VERSION, p3.ARCH_FLAGS, len(all_norms), total_mats, 0))
+            for nname, narr in all_norms:
+                nb = nname.encode("utf-8")
+                a32 = np.ascontiguousarray(narr, dtype="<f4").ravel()
+                fp.write(struct.pack("<H", len(nb)) + nb + struct.pack("<I", a32.size) + a32.tobytes())
+                pos += 2 + len(nb) + 4 + a32.size * 4
+            pos = p3._write_mat_record(fp, pos, "model.language_model.embed_tokens.weight", vocab_sz, D_MOD, V13_BLOCK_SIZE, 3 | p3.T16C_GAUSS_BIT, False, True, emb_pb, None, None)
         del emb_pb
 
         for l_idx, lyr in enumerate(e2e_layers):
@@ -1883,9 +1986,10 @@ def run_v13_pipeline(
                 pb_flat = arr_pb.reshape(-1)
                 v90._c_update_t16c_headers(lib_fq, pb_flat, do, di, bsz_p, mode_p, prec["sc"], prec["bi"])
                 lr_t = v93.quant_lr_int8_tuple(prec["u_lr"], prec["v_lr"]) if prec["u_lr"] is not None else None
-                hdr_bits, out_pb = v90.finalize_t16c_payload(pb_flat, do, di, bsz_p, mode_p, prec["is_rm"], prec["is_cb"])
-                inv_np = prec["inv_s"].detach().float().cpu().numpy().astype("<f4") if prec["inv_s"] is not None else None
-                pos = p3._write_mat_record(fp, pos, f"{pfx}.{pn}.weight", do, di, bsz_p, hdr_bits, asym_m, True, out_pb, inv_np, lr_t)
+                if fp is not None:
+                    hdr_bits, out_pb = v90.finalize_t16c_payload(pb_flat, do, di, bsz_p, mode_p, prec["is_rm"], prec["is_cb"])
+                    inv_np = prec["inv_s"].detach().float().cpu().numpy().astype("<f4") if prec["inv_s"] is not None else None
+                    pos = p3._write_mat_record(fp, pos, f"{pfx}.{pn}.weight", do, di, bsz_p, hdr_bits, asym_m, True, out_pb, inv_np, lr_t)
 
                 u_g, sc_g, bi_g = v90.unpack_tile16_headers_and_units(pb_flat, do, di, bsz_p, mode_p, H256_GPU)
                 inv_g = prec["inv_s"].to(device, dtype=torch.float32) if prec["inv_s"] is not None else None
@@ -1917,10 +2021,11 @@ def run_v13_pipeline(
                     q = apply_rope(rmsn_gpu(F.linear(xn, wq_s).view(b1 - b0, v90.V9_SEQ_LEN, NH, hd), g_qn_s), cs_r, sn_r, rot_d, hd).transpose(1, 2)
                     k = apply_rope(rmsn_gpu(F.linear(xn, wk_s).view(b1 - b0, v90.V9_SEQ_LEN, nkv, hd), g_kn_s), cs_r, sn_r, rot_d, hd).transpose(1, 2)
                     v = rmsn_gpu(F.linear(xn, wv_s).view(b1 - b0, v90.V9_SEQ_LEN, nkv, hd), None).transpose(1, 2)
-                    if l_idx in (58, 59):
+                    if ast_steps > 0 and l_idx in (58, 59):
+                        cap = cap_kv58 if l_idx == 58 else cap_kv59
+                        assert cap is not None
                         for gi in range(b0, b1):
                             if gi in ast_set:
-                                cap = cap_kv58 if l_idx == 58 else cap_kv59
                                 cap["k_rope"][gi] = k[gi - b0].to(torch.float16).cpu()
                                 cap["v_norm"][gi] = v[gi - b0].to(torch.float16).cpu()
                     ctx_s = F.scaled_dot_product_attention(q, k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1), is_causal=True, scale=1.0).transpose(1, 2).contiguous()
@@ -1932,9 +2037,11 @@ def run_v13_pipeline(
                     blk_e_cpu[b0 * v90.V9_SEQ_LEN : b1 * v90.V9_SEQ_LEN] = act_q.reshape(-1, v12.V12_MLP_BLOCKS, V13_BLOCK_SIZE).pow(2).sum(dim=-1).cpu()
                     X_replay[b0:b1] = ((xm + rmsn_gpu(F.linear(act_q, wd_s), g_pff_s)) * lsc_s).to(torch.float16).cpu()
 
-            # Use dense striding up to 65k tokens cleanly so routers fit richer V13 corpus
-            tok_stride = max(1, (N_SEQ * v90.V9_SEQ_LEN) // 65536)
-            xn_f, he_f = xn_cpu.reshape(-1, D_MOD)[::tok_stride], head_e_cpu[::tok_stride]
+            # Train routers strictly on N_TRAIN_POOL tokens (exclude anchor_seq_ids)
+            train_tok_n = N_TRAIN_POOL * v90.V9_SEQ_LEN
+            tok_stride = max(1, train_tok_n // 65536)
+            xn_f = xn_cpu[:N_TRAIN_POOL].reshape(-1, D_MOD)[::tok_stride]
+            he_f = head_e_cpu[:train_tok_n][::tok_stride]
             ntr_h = (xn_f.shape[0] * 9) // 10
             hr_net, hr_met = crtr.train_layer_router(
                 xn_f[:ntr_h], he_f[:ntr_h], xn_f[ntr_h:], he_f[ntr_h:],
@@ -1943,8 +2050,10 @@ def run_v13_pipeline(
             )
             head_crtr_layers.append(crtr.quantize_layer_for_crtr(hr_net, V13_BLOCK_SIZE))
 
-            xf_f, be_f = xf_cpu.reshape(-1, D_MOD)[::tok_stride], blk_e_cpu[::tok_stride]
-            my_f = (mod_sal_cpu[::tok_stride] > float(torch.quantile(mod_sal_cpu, 0.35).item())).float()
+            xf_f = xf_cpu[:N_TRAIN_POOL].reshape(-1, D_MOD)[::tok_stride]
+            be_f = blk_e_cpu[:train_tok_n][::tok_stride]
+            ms_pool = mod_sal_cpu[:train_tok_n]
+            my_f = (ms_pool[::tok_stride] > float(torch.quantile(ms_pool, 0.35).item())).float()
             ntr_r = (xf_f.shape[0] * 9) // 10
             r_net, r_met = crtr.train_layer_router(
                 xf_f[:ntr_r], be_f[:ntr_r], xf_f[ntr_r:], be_f[ntr_r:],
@@ -1959,25 +2068,29 @@ def run_v13_pipeline(
                 print(f"  [V13 Replay L{l_idx:02d}/59] crtr12_rec={r_met['val_recall_after']:.3f} hr8_rec={hr_met['val_recall_after']:.3f}", flush=True)
             del w_stud, xn_cpu, xf_cpu, head_e_cpu, blk_e_cpu, mod_sal_cpu
 
-        for rec_v in vision_mat_recs:
-            pos = p3._write_mat_record(fp, pos, *rec_v)
+        if fp is not None:
+            for rec_v in vision_mat_recs:
+                pos = p3._write_mat_record(fp, pos, *rec_v)
 
-    os.replace(tmp_t16c, OUT_T16C)
-    vm_c, ve_c = v70.verify_t16c_integrity(OUT_T16C)
-    assert vm_c == total_mats and ve_c == OUT_T16C.stat().st_size, f"Bad V13 T16C {vm_c}/{total_mats}"
-    assert OUT_T16C.stat().st_size <= MAX_V13_T16C_BYTES, f"V13 .t16c size {OUT_T16C.stat().st_size} > {MAX_V13_T16C_BYTES}"
-    cb_cnt = sdc.verify_t16c_file(OUT_T16C)["colblock_mats"]
-    l59_cos_final = float(F.cosine_similarity(X_replay[-32:].reshape(-1, D_MOD).float(), X_teach_l59[-32:].reshape(-1, D_MOD).float(), dim=-1).mean().item())
+    if write_t16c:
+        os.replace(tmp_t16c, OUT_T16C)
+        vm_c, ve_c = v70.verify_t16c_integrity(OUT_T16C)
+        assert vm_c == total_mats and ve_c == OUT_T16C.stat().st_size, f"Bad V13 T16C {vm_c}/{total_mats}"
+        assert OUT_T16C.stat().st_size <= MAX_V13_T16C_BYTES, f"V13 .t16c size {OUT_T16C.stat().st_size} > {MAX_V13_T16C_BYTES}"
+        cb_cnt = sdc.verify_t16c_file(OUT_T16C)["colblock_mats"]
+    else:
+        cb_cnt = 0
+    l59_cos_final = float(F.cosine_similarity(X_replay[:N_TRAIN_POOL][-32:].reshape(-1, D_MOD).float(), X_teach_l59[:N_TRAIN_POOL][-32:].reshape(-1, D_MOD).float(), dim=-1).mean().item())
     assert l59_cos_final >= 0.72, f"Stage 4 Replay final L59 cosine failed gate: {l59_cos_final:.5f} < 0.72"
 
     crtr.export_crtr(crtr_layers, OUT_CRTR)
     crtr.export_crtr(head_crtr_layers, OUT_HEAD_CRTR)
     fn_eff_g = fn_param.detach().to(device=device, dtype=torch.float32)
 
-    # Longer 500-step C8DB post_cell60 (kept fail-closed ONLY if quantized delta improves val KL)
+    # Longer 500-step C8DB post_cell60 strictly on N_TRAIN_POOL (kept ONLY if quantized delta improves val KL)
     c8db_entries: List[dict] = []
     emb_g = emb_eff.to(device=device, dtype=compute_dtype)
-    ans_flat = torch.nonzero(torch.from_numpy(all_ans_mask.reshape(-1)), as_tuple=False).squeeze(1)
+    ans_flat = torch.nonzero(torch.from_numpy(all_ans_mask[:N_TRAIN_POOL].reshape(-1)), as_tuple=False).squeeze(1)
     sel_ans = ans_flat[torch.linspace(0, ans_flat.numel() - 1, min(32768, ans_flat.numel())).long()]
     s_t, t_t = sel_ans // v90.V9_SEQ_LEN, sel_ans % v90.V9_SEQ_LEN
     hs_ans = rmsn_gpu(X_replay[s_t, t_t].to(device).unsqueeze(1), fn_eff_g).squeeze(1).float()
@@ -2033,189 +2146,197 @@ def run_v13_pipeline(
     del m60, mc60, o60, s60, hs_ans, ht_ans, W_c60, cand_c60
     torch.cuda.empty_cache()
 
-    # Full-Pool 4-Step Rollout Target-Shared Assistant (1600 steps)
-    hf_tok = os.environ.get("HF_TOKEN", "").strip() or None
-    ast_dir = Path(snapshot_download("google/gemma-4-31B-it-assistant", local_dir="/tmp/gemma4_ast", token=hf_tok, ignore_patterns=["*.bin", "*.pt"]))
-    ast_sd_raw: Dict[str, torch.Tensor] = {}
-    with safe_open(ast_dir / "model.safetensors", framework="pt", device="cpu") as sf_a:
-        for k in sf_a.keys():
-            ast_sd_raw[k] = sf_a.get_tensor(k)
-    ast_sd = v10.permute_assistant_state_dict(ast_sd_raw, perm_pi, D_MOD)
-    del ast_sd_raw
+    # Full-Pool 4-Step Rollout Target-Shared Assistant (skipped in `e2e-only` mode)
+    ast_metrics: Dict[str, object] = {"skipped": True, "steps": 0}
+    bh_metrics: Dict[str, object] = {"skipped": True, "steps": 0}
+    if ast_steps > 0:
+        assert cap_kv58 is not None and cap_kv59 is not None
+        hf_tok = os.environ.get("HF_TOKEN", "").strip() or None
+        ast_dir = Path(snapshot_download("google/gemma-4-31B-it-assistant", local_dir="/tmp/gemma4_ast", token=hf_tok, ignore_patterns=["*.bin", "*.pt"]))
+        ast_sd_raw: Dict[str, torch.Tensor] = {}
+        with safe_open(ast_dir / "model.safetensors", framework="pt", device="cpu") as sf_a:
+            for k in sf_a.keys():
+                ast_sd_raw[k] = sf_a.get_tensor(k)
+        ast_sd = v10.permute_assistant_state_dict(ast_sd_raw, perm_pi, D_MOD)
+        del ast_sd_raw
 
-    ast_dtype = compute_dtype if compute_dtype == torch.bfloat16 else torch.float32
-    ast_mod = v90.Gemma4AssistantTrain(
-        ast_sd, d_mod=D_MOD, nh=NH, nkv_s=NKV_S, nkv_f=NKV_F, hd_s=HD_S, hd_f=HD_F,
-        theta_l=THETA_L, part_l=PART_L, theta_g=THETA_G, part_g=PART_G, seq_len=v90.V9_SEQ_LEN, eps=EPS, compute_dtype=ast_dtype,
-    ).to(device)
-    with torch.no_grad():
-        ast_h_final = torch.empty((len(ast_seqs), v90.V9_SEQ_LEN, D_MOD), dtype=torch.float16)
-        for ai, gi in enumerate(ast_seqs):
-            hf_ai = rmsn_gpu(X_replay[gi].to(device), fn_eff_g).float()
-            if keep_c60:
-                hf_ai = hf_ai + v90._eval_c8d_gpu(hf_ai, cents60, experts60, H8_GPU)
-            ast_h_final[ai] = hf_ai.to(torch.float16).cpu()
-        nxt_ast = torch.from_numpy(all_seq_nxt[ast_seqs].reshape(-1)).long()
-        uniq_a, cnts_a = torch.unique(nxt_ast, return_counts=True)
-        cand_ids = uniq_a[torch.topk(cnts_a, min(16384, uniq_a.numel())).indices].to(device)
-        W_cand_g = emb_g[cand_ids].float()
-
-    n_ast_tr = max(1, (len(ast_seqs) * 7) // 8)
-    TAU_AST = 1.5
-
-    def eval_ast() -> Tuple[float, float]:
+        ast_dtype = compute_dtype if compute_dtype == torch.bfloat16 else torch.float32
+        ast_mod = v90.Gemma4AssistantTrain(
+            ast_sd, d_mod=D_MOD, nh=NH, nkv_s=NKV_S, nkv_f=NKV_F, hd_s=HD_S, hd_f=HD_F,
+            theta_l=THETA_L, part_l=PART_L, theta_g=THETA_G, part_g=PART_G, seq_len=v90.V9_SEQ_LEN, eps=EPS, compute_dtype=ast_dtype,
+        ).to(device)
         with torch.no_grad():
-            agrs = kls = 0.0
-            cnt = 0
-            for ai in range(n_ast_tr, len(ast_seqs)):
+            ast_h_final = torch.empty((len(ast_seqs), v90.V9_SEQ_LEN, D_MOD), dtype=torch.float16)
+            for ai, gi in enumerate(ast_seqs):
+                hf_ai = rmsn_gpu(X_replay[gi].to(device), fn_eff_g).float()
+                if keep_c60:
+                    hf_ai = hf_ai + v90._eval_c8d_gpu(hf_ai, cents60, experts60, H8_GPU)
+                ast_h_final[ai] = hf_ai.to(torch.float16).cpu()
+            nxt_ast = torch.from_numpy(all_seq_nxt[ast_seqs].reshape(-1)).long()
+            uniq_a, cnts_a = torch.unique(nxt_ast, return_counts=True)
+            cand_ids = uniq_a[torch.topk(cnts_a, min(16384, uniq_a.numel())).indices].to(device)
+            W_cand_g = emb_g[cand_ids].float()
+
+        n_ast_tr = max(1, (len(ast_seqs) * 7) // 8)
+        TAU_AST = 1.5
+
+        def eval_ast() -> Tuple[float, float]:
+            with torch.no_grad():
+                agrs = kls = 0.0
+                cnt = 0
+                for ai in range(n_ast_tr, len(ast_seqs)):
+                    gi = ast_seqs[ai]
+                    te = (emb_g[torch.from_numpy(all_seq_ids[gi, 1:]).long().to(device)].float() * ESCALE).unsqueeze(0)
+                    ha = ast_mod.forward_seq(
+                        te, ast_h_final[ai : ai + 1, :-1].to(device).float(),
+                        cap_kv58["k_rope"][gi].unsqueeze(0).to(device), cap_kv58["v_norm"][gi].unsqueeze(0).to(device),
+                        cap_kv59["k_rope"][gi].unsqueeze(0).to(device), cap_kv59["v_norm"][gi].unsqueeze(0).to(device),
+                    ).squeeze(0)
+                    hpost_n = rmsn_gpu(F.linear(ha.to(ast_dtype), ast_mod.post.to(ast_dtype)).float(), fn_eff_g)
+                    zs = SOFTCAP * torch.tanh((ast_h_final[ai, 1:].to(device).float() @ W_cand_g.T) / SOFTCAP)
+                    za = SOFTCAP * torch.tanh((hpost_n @ W_cand_g.T) / SOFTCAP)
+                    ps = F.softmax(zs / TAU_AST, dim=-1)
+                    kls += float(((ps * (torch.log(ps.clamp(min=1e-12)) - F.log_softmax(za / TAU_AST, dim=-1))).sum(dim=-1) * (TAU_AST * TAU_AST)).sum().item())
+                    agrs += float((za.argmax(dim=-1) == zs.argmax(dim=-1)).float().sum().item())
+                    cnt += ha.shape[0]
+                return kls / max(cnt, 1), agrs / max(cnt, 1)
+
+        akl0, aagr0 = eval_ast()
+        opt_a = torch.optim.AdamW(ast_mod.parameters(), lr=3.0e-4, weight_decay=1e-4)
+        sch_a = torch.optim.lr_scheduler.CosineAnnealingLR(opt_a, T_max=ast_steps, eta_min=1.5e-5)
+        best_aagr, best_asd = aagr0, {k: v.detach().cpu().clone() for k, v in ast_mod.state_dict().items()}
+        ast_bs = 8 if gpu_vram_gb >= 20.0 else 4
+        rng_a = np.random.default_rng(1313)
+        for st_a in range(ast_steps):
+            opt_a.zero_grad()
+            bais = rng_a.choice(n_ast_tr, size=min(ast_bs, n_ast_tr), replace=False).tolist()
+            te_l, bh_l, k58_l, v58_l, k59_l, v59_l, ht_l = [], [], [], [], [], [], []
+            for ai in bais:
                 gi = ast_seqs[ai]
-                te = (emb_g[torch.from_numpy(all_seq_ids[gi, 1:]).long().to(device)].float() * ESCALE).unsqueeze(0)
-                ha = ast_mod.forward_seq(
-                    te, ast_h_final[ai : ai + 1, :-1].to(device).float(),
-                    cap_kv58["k_rope"][gi].unsqueeze(0).to(device), cap_kv58["v_norm"][gi].unsqueeze(0).to(device),
-                    cap_kv59["k_rope"][gi].unsqueeze(0).to(device), cap_kv59["v_norm"][gi].unsqueeze(0).to(device),
-                ).squeeze(0)
-                hpost_n = rmsn_gpu(F.linear(ha.to(ast_dtype), ast_mod.post.to(ast_dtype)).float(), fn_eff_g)
-                zs = SOFTCAP * torch.tanh((ast_h_final[ai, 1:].to(device).float() @ W_cand_g.T) / SOFTCAP)
-                za = SOFTCAP * torch.tanh((hpost_n @ W_cand_g.T) / SOFTCAP)
-                ps = F.softmax(zs / TAU_AST, dim=-1)
-                kls += float(((ps * (torch.log(ps.clamp(min=1e-12)) - F.log_softmax(za / TAU_AST, dim=-1))).sum(dim=-1) * (TAU_AST * TAU_AST)).sum().item())
-                agrs += float((za.argmax(dim=-1) == zs.argmax(dim=-1)).float().sum().item())
-                cnt += ha.shape[0]
-            return kls / max(cnt, 1), agrs / max(cnt, 1)
+                te_l.append(emb_g[torch.from_numpy(all_seq_ids[gi, 1:]).long().to(device)].float() * ESCALE)
+                bh_l.append(ast_h_final[ai, :-1].to(device).float())
+                k58_l.append(cap_kv58["k_rope"][gi].to(device))
+                v58_l.append(cap_kv58["v_norm"][gi].to(device))
+                k59_l.append(cap_kv59["k_rope"][gi].to(device))
+                v59_l.append(cap_kv59["v_norm"][gi].to(device))
+                ht_l.append(ast_h_final[ai, 1:].to(device).float())
+            te_s, bh_s = torch.stack(te_l), torch.stack(bh_l)
+            k58_s, v58_s, k59_s, v59_s = torch.stack(k58_l), torch.stack(v58_l), torch.stack(k59_l), torch.stack(v59_l)
+            hst = torch.stack(ht_l)
 
-    akl0, aagr0 = eval_ast()
-    opt_a = torch.optim.AdamW(ast_mod.parameters(), lr=3.0e-4, weight_decay=1e-4)
-    sch_a = torch.optim.lr_scheduler.CosineAnnealingLR(opt_a, T_max=ast_steps, eta_min=1.5e-5)
-    best_aagr, best_asd = aagr0, {k: v.detach().cpu().clone() for k, v in ast_mod.state_dict().items()}
-    ast_bs = 8 if gpu_vram_gb >= 20.0 else 4
-    rng_a = np.random.default_rng(1313)
-    for st_a in range(ast_steps):
-        opt_a.zero_grad()
-        bais = rng_a.choice(n_ast_tr, size=min(ast_bs, n_ast_tr), replace=False).tolist()
-        te_l, bh_l, k58_l, v58_l, k59_l, v59_l, ht_l = [], [], [], [], [], [], []
-        for ai in bais:
-            gi = ast_seqs[ai]
-            te_l.append(emb_g[torch.from_numpy(all_seq_ids[gi, 1:]).long().to(device)].float() * ESCALE)
-            bh_l.append(ast_h_final[ai, :-1].to(device).float())
-            k58_l.append(cap_kv58["k_rope"][gi].to(device))
-            v58_l.append(cap_kv58["v_norm"][gi].to(device))
-            k59_l.append(cap_kv59["k_rope"][gi].to(device))
-            v59_l.append(cap_kv59["v_norm"][gi].to(device))
-            ht_l.append(ast_h_final[ai, 1:].to(device).float())
-        te_s, bh_s = torch.stack(te_l), torch.stack(bh_l)
-        k58_s, v58_s, k59_s, v59_s = torch.stack(k58_l), torch.stack(v58_l), torch.stack(k59_l), torch.stack(v59_l)
-        hst = torch.stack(ht_l)
+            with torch.no_grad():
+                zs = SOFTCAP * torch.tanh((hst.reshape(-1, D_MOD) @ W_cand_g.T) / SOFTCAP)
+                ps, ys_t1 = F.softmax(zs / TAU_AST, dim=-1), zs.argmax(dim=-1)
 
+            ha1 = ast_mod.forward_seq(te_s, bh_s, k58_s, v58_s, k59_s, v59_s)
+            hp1 = rmsn_gpu(F.linear(ha1.to(ast_dtype), ast_mod.post.to(ast_dtype)).float(), fn_eff_g)
+            za1 = SOFTCAP * torch.tanh((hp1.reshape(-1, D_MOD) @ W_cand_g.T) / SOFTCAP)
+
+            bh2 = torch.cat([bh_s[:, :1], hp1[:, :-1]], dim=1)
+            ha2 = ast_mod.forward_seq(te_s, bh2, k58_s, v58_s, k59_s, v59_s)
+            hp2 = rmsn_gpu(F.linear(ha2.to(ast_dtype), ast_mod.post.to(ast_dtype)).float(), fn_eff_g)
+
+            bh3 = torch.cat([bh_s[:, :1], hp2[:, :-1]], dim=1)
+            ha3 = ast_mod.forward_seq(te_s, bh3, k58_s, v58_s, k59_s, v59_s)
+            hp3 = rmsn_gpu(F.linear(ha3.to(ast_dtype), ast_mod.post.to(ast_dtype)).float(), fn_eff_g)
+
+            bh4 = torch.cat([bh_s[:, :1], hp3[:, :-1]], dim=1)
+            ha4 = ast_mod.forward_seq(te_s, bh4, k58_s, v58_s, k59_s, v59_s)
+            hp4 = rmsn_gpu(F.linear(ha4.to(ast_dtype), ast_mod.post.to(ast_dtype)).float(), fn_eff_g)
+
+            loss_a = (
+                ((ps * (torch.log(ps.clamp(min=1e-12)) - F.log_softmax(za1 / TAU_AST, dim=-1))).sum(dim=-1) * (TAU_AST * TAU_AST)).mean()
+                + 0.45 * F.cross_entropy(za1, ys_t1)
+                + 0.40 * (F.mse_loss(hp1, hst) / (hst.var() + 1e-5))
+                + 0.30 * (1.0 - F.cosine_similarity(hp2[:, 1:], hst[:, 1:], dim=-1).mean())
+                + 0.25 * (1.0 - F.cosine_similarity(hp3[:, 2:], hst[:, 2:], dim=-1).mean())
+                + 0.20 * (1.0 - F.cosine_similarity(hp4[:, 3:], hst[:, 3:], dim=-1).mean())
+            )
+            loss_a.backward()
+            torch.nn.utils.clip_grad_norm_(ast_mod.parameters(), 1.0)
+            opt_a.step()
+            sch_a.step()
+            if (st_a + 1) % 200 == 0 or (st_a + 1) == ast_steps:
+                klv, agrv = eval_ast()
+                print(f"    [V13 Ast step {st_a+1:04d}/{ast_steps}] Val KL={klv:.4f} TargetSharedTop1={agrv*100:.1f}%", flush=True)
+                if agrv > best_aagr:
+                    best_aagr, best_asd = agrv, {k: v.detach().cpu().clone() for k, v in ast_mod.state_dict().items()}
+
+        ast_mod.load_state_dict({k: v.to(device) for k, v in best_asd.items()})
+        akl1, aagr1 = eval_ast()
+        print(f"  [V13 Target-Shared Assistant (4-step, pool={len(ast_seqs)})] Val KL={akl0:.4f}->{akl1:.4f} | Top1Agree={aagr0*100:.1f}%->{aagr1*100:.1f}%", flush=True)
+
+        ast_sd["pre_projection.weight"] = ast_mod.pre.detach().to(torch.bfloat16).cpu()
+        ast_sd["post_projection.weight"] = ast_mod.post.detach().to(torch.bfloat16).cpu()
+        ast_sd["model.norm.weight"] = ast_mod.fn.detach().to(torch.bfloat16).cpu()
+        for la, m in enumerate(ast_mod.layers):
+            pa_k = f"model.layers.{la}."
+            for k_s, par in [
+                ("self_attn.q_proj.weight", m.q_proj), ("self_attn.o_proj.weight", m.o_proj),
+                ("mlp.gate_proj.weight", m.gate), ("mlp.up_proj.weight", m.up), ("mlp.down_proj.weight", m.down),
+                ("input_layernorm.weight", m.n_in), ("self_attn.q_norm.weight", m.n_qn),
+                ("post_attention_layernorm.weight", m.n_pa), ("pre_feedforward_layernorm.weight", m.n_pf),
+                ("post_feedforward_layernorm.weight", m.n_pff),
+            ]:
+                ast_sd[pa_k + k_s] = par.detach().to(torch.bfloat16).cpu()
+            ast_sd[pa_k + "layer_scalar"] = m.lsc.detach().to(torch.bfloat16).cpu().reshape(ast_sd[pa_k + "layer_scalar"].shape)
+        ast_sf = OUT_DIR / "assistant_v13_permuted.safetensors"
+        st_save_file(ast_sd, str(ast_sf))
+        bhmod.pack_assistant_body_from_safetensors(ast_sf, OUT_AST_Q2, body_bits=2, block_size=64, has_fwht=True)
+        bhmod.pack_assistant_body_from_safetensors(ast_sf, OUT_AST_Q4, body_bits=4, block_size=64, has_fwht=True)
+        ast_sf.unlink(missing_ok=True)
+        del opt_a, sch_a, ast_sd, best_asd, W_cand_g
+        ast_metrics = {"kl_before": round(akl0, 4), "kl_after": round(akl1, 4), "top1_before": round(aagr0, 4), "top1_after": round(aagr1, 4), "steps": ast_steps, "rollout_k": 4, "pool_seqs": len(ast_seqs)}
+
+        trie = bhmod.BpePrefixTrie.from_tokenizer_json(tok_path)
+        h_ast_chunks = []
         with torch.no_grad():
-            zs = SOFTCAP * torch.tanh((hst.reshape(-1, D_MOD) @ W_cand_g.T) / SOFTCAP)
-            ps, ys_t1 = F.softmax(zs / TAU_AST, dim=-1), zs.argmax(dim=-1)
+            for b0 in range(0, len(ast_seqs), 32):
+                bais = list(range(b0, min(b0 + 32, len(ast_seqs))))
+                gis = [ast_seqs[ai] for ai in bais]
+                te_s = torch.stack([emb_g[torch.from_numpy(all_seq_ids[gi, 1:]).long().to(device)].float() * ESCALE for gi in gis])
+                bh_s = ast_h_final[b0 : b0 + len(bais), :-1].to(device).float()
+                k58_s = torch.stack([cap_kv58["k_rope"][gi].to(device) for gi in gis])
+                v58_s = torch.stack([cap_kv58["v_norm"][gi].to(device) for gi in gis])
+                k59_s = torch.stack([cap_kv59["k_rope"][gi].to(device) for gi in gis])
+                v59_s = torch.stack([cap_kv59["v_norm"][gi].to(device) for gi in gis])
+                h_ast_chunks.append(ast_mod.forward_seq(te_s, bh_s, k58_s, v58_s, k59_s, v59_s).cpu())
+        ast_post_g = ast_mod.post.detach().to(device=device, dtype=ast_dtype)
+        del ast_mod, cap_kv58, cap_kv59
+        torch.cuda.empty_cache()
 
-        ha1 = ast_mod.forward_seq(te_s, bh_s, k58_s, v58_s, k59_s, v59_s)
-        hp1 = rmsn_gpu(F.linear(ha1.to(ast_dtype), ast_mod.post.to(ast_dtype)).float(), fn_eff_g)
-        za1 = SOFTCAP * torch.tanh((hp1.reshape(-1, D_MOD) @ W_cand_g.T) / SOFTCAP)
+        H_ast_all = torch.cat(h_ast_chunks, dim=0).reshape(-1, 1024)
+        H_stud_tgt = ast_h_final[:, 1:, :].reshape(-1, D_MOD)
+        top_ids_t = torch.empty((H_stud_tgt.shape[0], 64), dtype=torch.int32)
+        top_probs_t = torch.empty((H_stud_tgt.shape[0], 64), dtype=torch.float32)
+        with torch.no_grad():
+            for i0 in range(0, H_stud_tgt.shape[0], 512):
+                i1 = min(i0 + 512, H_stud_tgt.shape[0])
+                hp_b = rmsn_gpu(F.linear(H_ast_all[i0:i1].to(device, dtype=ast_dtype), ast_post_g).float(), fn_eff_g)
+                h_blend = (0.60 * hp_b + 0.40 * H_stud_tgt[i0:i1].to(device, dtype=torch.float32)).clamp(-65000.0, 65000.0).to(compute_dtype)
+                lg_b = SOFTCAP * torch.tanh((h_blend @ emb_g.T).float() / SOFTCAP)
+                tv, ti = torch.topk(lg_b, k=64, dim=-1)
+                top_probs_t[i0:i1] = F.softmax(tv / 0.5, dim=-1).cpu()
+                top_ids_t[i0:i1] = ti.to(torch.int32).cpu()
+        del emb_g, ast_post_g, H_stud_tgt, ast_h_final
+        student_argmax_ids = torch.tensor(v70.select_first_valid_trie_ids(top_ids_t, trie), dtype=torch.long)
+        act_bundle = OUT_DIR / "v13_bhdr_acts.pt"
+        torch.save({"h_final": H_ast_all.half(), "gold_ids": student_argmax_ids, "top_ids": top_ids_t, "top_probs": top_probs_t}, act_bundle)
+        bh_rpt = bhmod.train_from_activations(act_bundle, tok_path, OUT_BHDR, d_byte=256, max_bytes=48, steps=bhdr_steps, batch_size=256, lr=3e-3, device=str(device))
+        act_bundle.unlink(missing_ok=True)
+        bh_loaded = bhmod.load_bhdr_v1(OUT_BHDR)
+        beam_hits = sum(1 for hv, gv in zip(H_ast_all[-256:].numpy().astype(np.float32), student_argmax_ids[-256:].tolist()) if bhmod.decode_bhdr_np_beam(bh_loaded, trie, hv, beam_width=2)[0] == gv)
+        bh_metrics = {**bh_rpt["metrics"], "heldout_beam_top1_acc": round(beam_hits / 256.0, 4), "steps": bhdr_steps}
+        assert bh_metrics["heldout_beam_top1_acc"] >= 0.20, f"BHDR-256 heldout_beam_top1_acc failed gate: {bh_metrics['heldout_beam_top1_acc']}"
+        del H_ast_all, student_argmax_ids, top_ids_t, top_probs_t
 
-        bh2 = torch.cat([bh_s[:, :1], hp1[:, :-1]], dim=1)
-        ha2 = ast_mod.forward_seq(te_s, bh2, k58_s, v58_s, k59_s, v59_s)
-        hp2 = rmsn_gpu(F.linear(ha2.to(ast_dtype), ast_mod.post.to(ast_dtype)).float(), fn_eff_g)
-
-        bh3 = torch.cat([bh_s[:, :1], hp2[:, :-1]], dim=1)
-        ha3 = ast_mod.forward_seq(te_s, bh3, k58_s, v58_s, k59_s, v59_s)
-        hp3 = rmsn_gpu(F.linear(ha3.to(ast_dtype), ast_mod.post.to(ast_dtype)).float(), fn_eff_g)
-
-        bh4 = torch.cat([bh_s[:, :1], hp3[:, :-1]], dim=1)
-        ha4 = ast_mod.forward_seq(te_s, bh4, k58_s, v58_s, k59_s, v59_s)
-        hp4 = rmsn_gpu(F.linear(ha4.to(ast_dtype), ast_mod.post.to(ast_dtype)).float(), fn_eff_g)
-
-        loss_a = (
-            ((ps * (torch.log(ps.clamp(min=1e-12)) - F.log_softmax(za1 / TAU_AST, dim=-1))).sum(dim=-1) * (TAU_AST * TAU_AST)).mean()
-            + 0.45 * F.cross_entropy(za1, ys_t1)
-            + 0.40 * (F.mse_loss(hp1, hst) / (hst.var() + 1e-5))
-            + 0.30 * (1.0 - F.cosine_similarity(hp2[:, 1:], hst[:, 1:], dim=-1).mean())
-            + 0.25 * (1.0 - F.cosine_similarity(hp3[:, 2:], hst[:, 2:], dim=-1).mean())
-            + 0.20 * (1.0 - F.cosine_similarity(hp4[:, 3:], hst[:, 3:], dim=-1).mean())
-        )
-        loss_a.backward()
-        torch.nn.utils.clip_grad_norm_(ast_mod.parameters(), 1.0)
-        opt_a.step()
-        sch_a.step()
-        if (st_a + 1) % 200 == 0 or (st_a + 1) == ast_steps:
-            klv, agrv = eval_ast()
-            print(f"    [V13 Ast step {st_a+1:04d}/{ast_steps}] Val KL={klv:.4f} TargetSharedTop1={agrv*100:.1f}%", flush=True)
-            if agrv > best_aagr:
-                best_aagr, best_asd = agrv, {k: v.detach().cpu().clone() for k, v in ast_mod.state_dict().items()}
-
-    ast_mod.load_state_dict({k: v.to(device) for k, v in best_asd.items()})
-    akl1, aagr1 = eval_ast()
-    print(f"  [V13 Target-Shared Assistant (4-step, pool={len(ast_seqs)})] Val KL={akl0:.4f}->{akl1:.4f} | Top1Agree={aagr0*100:.1f}%->{aagr1*100:.1f}%", flush=True)
-
-    ast_sd["pre_projection.weight"] = ast_mod.pre.detach().to(torch.bfloat16).cpu()
-    ast_sd["post_projection.weight"] = ast_mod.post.detach().to(torch.bfloat16).cpu()
-    ast_sd["model.norm.weight"] = ast_mod.fn.detach().to(torch.bfloat16).cpu()
-    for la, m in enumerate(ast_mod.layers):
-        pa_k = f"model.layers.{la}."
-        for k_s, par in [
-            ("self_attn.q_proj.weight", m.q_proj), ("self_attn.o_proj.weight", m.o_proj),
-            ("mlp.gate_proj.weight", m.gate), ("mlp.up_proj.weight", m.up), ("mlp.down_proj.weight", m.down),
-            ("input_layernorm.weight", m.n_in), ("self_attn.q_norm.weight", m.n_qn),
-            ("post_attention_layernorm.weight", m.n_pa), ("pre_feedforward_layernorm.weight", m.n_pf),
-            ("post_feedforward_layernorm.weight", m.n_pff),
-        ]:
-            ast_sd[pa_k + k_s] = par.detach().to(torch.bfloat16).cpu()
-        ast_sd[pa_k + "layer_scalar"] = m.lsc.detach().to(torch.bfloat16).cpu().reshape(ast_sd[pa_k + "layer_scalar"].shape)
-    ast_sf = OUT_DIR / "assistant_v13_permuted.safetensors"
-    st_save_file(ast_sd, str(ast_sf))
-    bhmod.pack_assistant_body_from_safetensors(ast_sf, OUT_AST_Q2, body_bits=2, block_size=64, has_fwht=True)
-    bhmod.pack_assistant_body_from_safetensors(ast_sf, OUT_AST_Q4, body_bits=4, block_size=64, has_fwht=True)
-    ast_sf.unlink(missing_ok=True)
-    del opt_a, sch_a, ast_sd, best_asd, W_cand_g
-
-    # Train upgraded BHDR-256 sidecar (`bhdr_steps=5000`)
-    trie = bhmod.BpePrefixTrie.from_tokenizer_json(tok_path)
-    h_ast_chunks = []
-    with torch.no_grad():
-        for b0 in range(0, len(ast_seqs), 32):
-            bais = list(range(b0, min(b0 + 32, len(ast_seqs))))
-            gis = [ast_seqs[ai] for ai in bais]
-            te_s = torch.stack([emb_g[torch.from_numpy(all_seq_ids[gi, 1:]).long().to(device)].float() * ESCALE for gi in gis])
-            bh_s = ast_h_final[b0 : b0 + len(bais), :-1].to(device).float()
-            k58_s = torch.stack([cap_kv58["k_rope"][gi].to(device) for gi in gis])
-            v58_s = torch.stack([cap_kv58["v_norm"][gi].to(device) for gi in gis])
-            k59_s = torch.stack([cap_kv59["k_rope"][gi].to(device) for gi in gis])
-            v59_s = torch.stack([cap_kv59["v_norm"][gi].to(device) for gi in gis])
-            h_ast_chunks.append(ast_mod.forward_seq(te_s, bh_s, k58_s, v58_s, k59_s, v59_s).cpu())
-    ast_post_g = ast_mod.post.detach().to(device=device, dtype=ast_dtype)
-    del ast_mod, cap_kv58, cap_kv59
-    torch.cuda.empty_cache()
-
-    H_ast_all = torch.cat(h_ast_chunks, dim=0).reshape(-1, 1024)
-    H_stud_tgt = ast_h_final[:, 1:, :].reshape(-1, D_MOD)
-    top_ids_t = torch.empty((H_stud_tgt.shape[0], 64), dtype=torch.int32)
-    top_probs_t = torch.empty((H_stud_tgt.shape[0], 64), dtype=torch.float32)
-    with torch.no_grad():
-        for i0 in range(0, H_stud_tgt.shape[0], 512):
-            i1 = min(i0 + 512, H_stud_tgt.shape[0])
-            hp_b = rmsn_gpu(F.linear(H_ast_all[i0:i1].to(device, dtype=ast_dtype), ast_post_g).float(), fn_eff_g)
-            h_blend = (0.60 * hp_b + 0.40 * H_stud_tgt[i0:i1].to(device, dtype=torch.float32)).clamp(-65000.0, 65000.0).to(compute_dtype)
-            lg_b = SOFTCAP * torch.tanh((h_blend @ emb_g.T).float() / SOFTCAP)
-            tv, ti = torch.topk(lg_b, k=64, dim=-1)
-            top_probs_t[i0:i1] = F.softmax(tv / 0.5, dim=-1).cpu()
-            top_ids_t[i0:i1] = ti.to(torch.int32).cpu()
-    del emb_g, ast_post_g, H_stud_tgt, ast_h_final
-    student_argmax_ids = torch.tensor(v70.select_first_valid_trie_ids(top_ids_t, trie), dtype=torch.long)
-    act_bundle = OUT_DIR / "v13_bhdr_acts.pt"
-    torch.save({"h_final": H_ast_all.half(), "gold_ids": student_argmax_ids, "top_ids": top_ids_t, "top_probs": top_probs_t}, act_bundle)
-    bh_rpt = bhmod.train_from_activations(act_bundle, tok_path, OUT_BHDR, d_byte=256, max_bytes=48, steps=bhdr_steps, batch_size=256, lr=3e-3, device=str(device))
-    act_bundle.unlink(missing_ok=True)
-    bh_loaded = bhmod.load_bhdr_v1(OUT_BHDR)
-    beam_hits = sum(1 for hv, gv in zip(H_ast_all[-256:].numpy().astype(np.float32), student_argmax_ids[-256:].tolist()) if bhmod.decode_bhdr_np_beam(bh_loaded, trie, hv, beam_width=2)[0] == gv)
-    bh_metrics = {**bh_rpt["metrics"], "heldout_beam_top1_acc": round(beam_hits / 256.0, 4), "steps": bhdr_steps}
-    assert bh_metrics["heldout_beam_top1_acc"] >= 0.20, f"BHDR-256 heldout_beam_top1_acc failed gate: {bh_metrics['heldout_beam_top1_acc']}"
-    del H_ast_all, student_argmax_ids, top_ids_t, top_probs_t
-
-    all_artifact_paths = (OUT_T16C, OUT_CRTR, OUT_HEAD_CRTR, OUT_C8D, OUT_AST_Q2, OUT_AST_Q4, OUT_BHDR)
+    artifact_list: List[Path] = [OUT_CRTR, OUT_HEAD_CRTR, OUT_C8D]
+    if write_t16c:
+        artifact_list.insert(0, OUT_T16C)
+    if ast_steps > 0:
+        artifact_list.extend([OUT_AST_Q2, OUT_AST_Q4, OUT_BHDR])
     artifacts = {}
-    for fp_out in all_artifact_paths:
+    for fp_out in artifact_list:
         sz_b = fp_out.stat().st_size
         hx_b = v90._sha256_file(fp_out)
         if DRIVE_DIR is not None:
@@ -2225,21 +2346,22 @@ def run_v13_pipeline(
     rpt = {
         "version": "V13-FRONTIER-QAT-BITPLANE-STE-VISION",
         "revision": V13_PIPELINE_REVISION,
+        "mode": mode,
         "init_t16c": str(init_t16c),
         "gpu": gpu_name,
         "elapsed_s": round(time.perf_counter() - t0_all, 2),
-        "t16c_bytes": OUT_T16C.stat().st_size,
-        "t16c_gib": round(OUT_T16C.stat().st_size / (1024**3), 4),
+        "t16c_bytes": OUT_T16C.stat().st_size if write_t16c else None,
+        "t16c_gib": round(OUT_T16C.stat().st_size / (1024**3), 4) if write_t16c else None,
         "budget": bgt,
         "colblock_mats": cb_cnt,
         "l59_cos": round(l59_cos_final, 5),
-        "corpus": {"n_text_seq": N_TEXT_SEQ, "n_vlm_seq": N_VLM_SEQ, "domains": prep["domain_counts"], "als_fitted": prep["als_fitted"], "als_zero_fallback": prep["als_zero_fallback"]},
+        "corpus": {"n_text_seq": N_TEXT_SEQ, "n_vlm_seq": N_VLM_SEQ, "n_anchor_seq": N_ANCHOR_SEQ, "domains": prep["domain_counts"], "als_fitted": prep["als_fitted"], "als_zero_fallback": prep["als_zero_fallback"]},
         "e2e_stage2_5": e2e_metrics,
         "vision_grounding": vision_metrics,
         "crtr_mean_recall": round(float(np.mean([r["crtr_recall"] for r in layer_logs])), 5),
         "head_crtr_mean_recall": round(float(np.mean([r["head_crtr_recall"] for r in layer_logs])), 5),
         "c8db_post_cell60": {"kl_before": round(kl60_0, 4), "kl_after": round(kl60_q, 4), "kept": keep_c60},
-        "assistant_target_shared": {"kl_before": round(akl0, 4), "kl_after": round(akl1, 4), "top1_before": round(aagr0, 4), "top1_after": round(aagr1, 4), "steps": ast_steps, "rollout_k": 4, "pool_seqs": len(ast_seqs)},
+        "assistant_target_shared": ast_metrics,
         "bhdr256": bh_metrics,
         "artifacts": artifacts,
     }
@@ -2255,10 +2377,13 @@ def run_v13_pipeline(
         expected_sha[sums_v13.name] = v90._sha256_file(sums_v13)
         v90._verify_drive_sha256(DRIVE_DIR, expected_sha)
 
+    dkl_s = f"{e2e_metrics['val_kl_after']:.4f}" if "val_kl_after" in e2e_metrics else "skipped"
+    ckl_s = f"{e2e_metrics['val_cca_tier2_kl_after']:.4f}" if "val_cca_tier2_kl_after" in e2e_metrics else "skipped"
+    akl_s = f"{e2e_metrics['anchor_kl_after']:.4f}" if e2e_metrics.get("anchor_kl_after") is not None else "n/a"
+    ast_s = f"{float(ast_metrics['top1_after'])*100:.1f}%" if "top1_after" in ast_metrics else "skipped"
     print(
-        f"[V13 COMPLETE] elapsed={(time.perf_counter()-t0_all)/60:.1f} min | "
-        f"{OUT_T16C.name}={rpt['t16c_gib']} GiB | dense_kl={e2e_metrics['val_kl_after']:.4f} | "
-        f"cca_tier2_kl={e2e_metrics['val_cca_tier2_kl_after']:.4f} | ast_top1={aagr1*100:.1f}%",
+        f"[V13 COMPLETE] mode={mode} elapsed={(time.perf_counter()-t0_all)/60:.1f} min | "
+        f"t16c_gib={rpt['t16c_gib']} | dense_kl={dkl_s} cca_tier2_kl={ckl_s} anchor_kl={akl_s} | ast_top1={ast_s}",
         flush=True,
     )
     if os.environ.get("COLAB_AUTO_UNASSIGN", "1") == "1":
@@ -2298,20 +2423,21 @@ def run_selftest() -> int:
             g1_ok = False
     gate("Gate 1: Vectorized Bitplane Pack <-> Unpack Exact Parity (1b/2b/3b + padded tiles)", g1_ok)
 
-    # Gate 2: V13 budget < V10, 16/16 Core protected, 18 new Core+Early down_proj LR + ALS residual check
-    bgt = compute_v13_budget_bytes()
+    # Gate 2: V13 budget < V10, delta_vs_v12_mib <= 2.2 (r=4 leaves ~1.7 MiB Pi 4 margin), 17 LR + ALS fit
+    bgt = compute_v13_budget_bytes(lr_rank=V13_CORE_LR_RANK)
     v10_b = int(v10.compute_v10_budget_bytes()["total_t16c_bytes"])
     als_x = torch.randn(48, 64)
     als_w = torch.randn(32, 4) @ torch.randn(4, 64) * 0.25
-    als_t, _ = v10.fit_v10_als_lr_int8(als_w, torch.zeros_like(als_w), als_x, 8)
+    als_t, _ = v10.fit_v10_als_lr_int8(als_w, torch.zeros_like(als_w), als_x, V13_CORE_LR_RANK)
     g2_ok = (
         int(bgt["total_t16c_bytes"]) < v10_b
         and int(bgt["total_t16c_bytes"]) <= MAX_V13_T16C_BYTES
+        and float(bgt["delta_vs_v12_mib"]) <= 2.25
         and int(bgt["added_core_down_lr_count"]) == len(V13_ALS_DOWN_LAYERS)
         and len(bgt["unprotected_cores"]) == 0
         and als_t is not None
     )
-    gate("Gate 2: V13 Budget < V10 & 17 Core/Early Down LR + ALS Residual Fit", g2_ok, f"total={bgt['total_t16c_gib']} GiB, added_lr={bgt['added_core_down_lr_count']}")
+    gate("Gate 2: V13 r=4 Budget (+2.09 MiB < V12 Margin) & 17 Core/Early Down LR + ALS Fit", g2_ok, f"total={bgt['total_t16c_gib']} GiB, delta_v12={bgt['delta_vs_v12_mib']} MiB, added_lr={bgt['added_core_down_lr_count']}")
 
     # Gate 3: Discrete Bitplane Hysteresis Vote STE reduces real loss via bit flips + rollback safety
     torch.manual_seed(13)
@@ -2416,19 +2542,24 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Language-U V13 Frontier QAT Pipeline")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--run", action="store_true")
+    ap.add_argument("--mode", choices=("full", "assistant-only", "e2e-only"), default="full")
     ap.add_argument("--init-t16c", type=Path, default=DEFAULT_INIT_T16C)
     ap.add_argument("--e2e-steps", type=int, default=180)
-    ap.add_argument("--vis-steps", type=int, default=100)
+    ap.add_argument("--vis-steps", type=int, default=0)
     ap.add_argument("--ast-steps", type=int, default=1600)
     ap.add_argument("--bhdr-steps", type=int, default=5000)
     ap.add_argument("--micro-bs", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--lr-base", type=float, default=3.5e-5)
-    ap.add_argument("--disable-bitplane-ste", action="store_true")
+    ap.add_argument("--lr-rank", type=int, default=V13_CORE_LR_RANK)
+    ap.add_argument("--ce-target", choices=("teacher_top1", "dataset"), default="teacher_top1")
+    ap.add_argument("--ce-weight", type=float, default=0.08)
+    ap.add_argument("--enable-bitplane-ste", action="store_true", default=False)
     args = ap.parse_args()
     if args.selftest or (not args.run and not torch.cuda.is_available()):
         return run_selftest()
     run_v13_pipeline(
+        mode=args.mode,
         init_t16c=args.init_t16c,
         e2e_steps=args.e2e_steps,
         vis_steps=args.vis_steps,
@@ -2437,7 +2568,10 @@ def main() -> int:
         micro_bs=args.micro_bs,
         grad_accum=args.grad_accum,
         lr_base=args.lr_base,
-        enable_bitplane_ste=(not args.disable_bitplane_ste),
+        lr_rank=args.lr_rank,
+        ce_target=args.ce_target,
+        ce_weight=args.ce_weight,
+        enable_bitplane_ste=args.enable_bitplane_ste,
     )
     return 0
 
