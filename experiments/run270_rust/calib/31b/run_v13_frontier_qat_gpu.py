@@ -74,7 +74,7 @@ DRIVE_DIR: Optional[Path] = Path(_drv_env) if _drv_env else None
 DEFAULT_INIT_T16C = Path(
     os.environ.get(
         "V13_INIT_T16C",
-        "/content/drive/MyDrive/gemma4_v12_5_atlas_cascade/gemma4_31b_v12_5_atlas_cascade.t16c",
+        "/content/drive/MyDrive/gemma4_v12_atlas_cascade/gemma4_31b_v12_atlas_cascade.t16c",
     )
 )
 
@@ -1653,7 +1653,7 @@ def run_v13_pipeline(
     micro_bs: int = 8,
     grad_accum: int = 2,
     lr_base: float = 3.5e-5,
-    lr_rank: int = V13_CORE_LR_RANK,
+    lr_rank: int = 0,
     ce_target: str = "teacher_top1",
     ce_weight: float = 0.08,
     enable_bitplane_ste: bool = False,
@@ -2423,21 +2423,23 @@ def run_selftest() -> int:
             g1_ok = False
     gate("Gate 1: Vectorized Bitplane Pack <-> Unpack Exact Parity (1b/2b/3b + padded tiles)", g1_ok)
 
-    # Gate 2: V13 budget < V10, delta_vs_v12_mib <= 2.2 (r=4 leaves ~1.7 MiB Pi 4 margin), 17 LR + ALS fit
+    # Gate 2: V13 budget checks (r=0 Pi4-safe zero delta AND r=4 Core/Early Down LR < V10) + ALS fit
+    bgt0 = compute_v13_budget_bytes(lr_rank=0)
     bgt = compute_v13_budget_bytes(lr_rank=V13_CORE_LR_RANK)
     v10_b = int(v10.compute_v10_budget_bytes()["total_t16c_bytes"])
     als_x = torch.randn(48, 64)
     als_w = torch.randn(32, 4) @ torch.randn(4, 64) * 0.25
     als_t, _ = v10.fit_v10_als_lr_int8(als_w, torch.zeros_like(als_w), als_x, V13_CORE_LR_RANK)
     g2_ok = (
-        int(bgt["total_t16c_bytes"]) < v10_b
+        float(bgt0["delta_vs_v12_mib"]) == 0.0
+        and int(bgt["total_t16c_bytes"]) < v10_b
         and int(bgt["total_t16c_bytes"]) <= MAX_V13_T16C_BYTES
         and float(bgt["delta_vs_v12_mib"]) <= 2.25
         and int(bgt["added_core_down_lr_count"]) == len(V13_ALS_DOWN_LAYERS)
         and len(bgt["unprotected_cores"]) == 0
         and als_t is not None
     )
-    gate("Gate 2: V13 r=4 Budget (+2.09 MiB < V12 Margin) & 17 Core/Early Down LR + ALS Fit", g2_ok, f"total={bgt['total_t16c_gib']} GiB, delta_v12={bgt['delta_vs_v12_mib']} MiB, added_lr={bgt['added_core_down_lr_count']}")
+    gate("Gate 2: V13 r=0 (+0.00 MiB) & r=4 (+2.09 MiB < V12 Margin) Budgets + 17 Core LR", g2_ok, f"r0={bgt0['total_t16c_gib']} GiB, r4={bgt['total_t16c_gib']} GiB, delta_v12={bgt['delta_vs_v12_mib']} MiB")
 
     # Gate 3: Discrete Bitplane Hysteresis Vote STE reduces real loss via bit flips + rollback safety
     torch.manual_seed(13)
@@ -2551,7 +2553,7 @@ def main() -> int:
     ap.add_argument("--micro-bs", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--lr-base", type=float, default=3.5e-5)
-    ap.add_argument("--lr-rank", type=int, default=V13_CORE_LR_RANK)
+    ap.add_argument("--lr-rank", type=int, default=0)
     ap.add_argument("--ce-target", choices=("teacher_top1", "dataset"), default="teacher_top1")
     ap.add_argument("--ce-weight", type=float, default=0.08)
     ap.add_argument("--enable-bitplane-ste", action="store_true", default=False)
