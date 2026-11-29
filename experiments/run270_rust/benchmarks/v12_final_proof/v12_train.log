@@ -1,0 +1,310 @@
+[V10 Start] GPU=NVIDIA L4 (22.0 GiB) | target=6.2592 GiB | zero tern5 | e2e_steps=200 | mbs=8x2
+
+Fetching 9 files:   0%|          | 0/9 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+
+Fetching 9 files:  11%|█         | 1/9 [00:00<00:02,  3.32it/s]
+Fetching 9 files:  78%|███████▊  | 7/9 [00:00<00:00, 14.70it/s]
+Fetching 9 files:  89%|████████▉ | 8/9 [00:19<00:00, 14.70it/s]
+Fetching 9 files: 100%|██████████| 9/9 [01:03<00:00,  9.40s/it]
+Fetching 9 files: 100%|██████████| 9/9 [01:03<00:00,  7.01s/it]
+[Stage 1] Building decontaminated STEM/code/science + COCO VLM corpus...
+
+Generating train split:   0%|          | 0/7473 [00:00<?, ? examples/s]
+Generating train split: 100%|██████████| 7473/7473 [00:00<00:00, 182593.70 examples/s]
+
+Generating test split:   0%|          | 0/1319 [00:00<?, ? examples/s]
+Generating test split: 100%|██████████| 1319/1319 [00:00<00:00, 287585.74 examples/s]
+
+Generating train split:   0%|          | 0/120 [00:00<?, ? examples/s]
+Generating train split: 100%|██████████| 120/120 [00:00<00:00, 30054.13 examples/s]
+
+Generating test split:   0%|          | 0/257 [00:00<?, ? examples/s]
+Generating test split: 100%|██████████| 257/257 [00:00<00:00, 74773.59 examples/s]
+
+Generating validation split:   0%|          | 0/43 [00:00<?, ? examples/s]
+Generating validation split: 100%|██████████| 43/43 [00:00<00:00, 14909.07 examples/s]
+
+Generating prompt split:   0%|          | 0/7 [00:00<?, ? examples/s]
+Generating prompt split: 100%|██████████| 7/7 [00:00<00:00, 2652.94 examples/s]
+
+Generating train split:   0%|          | 0/11679 [00:00<?, ? examples/s]
+Generating train split: 100%|██████████| 11679/11679 [00:00<00:00, 432018.45 examples/s]
+
+Generating validation split:   0%|          | 0/1000 [00:00<?, ? examples/s]
+Generating validation split: 100%|██████████| 1000/1000 [00:00<00:00, 236498.67 examples/s]
+
+Generating test split:   0%|          | 0/1000 [00:00<?, ? examples/s]
+Generating test split: 100%|██████████| 1000/1000 [00:00<00:00, 232062.85 examples/s]
+
+Downloading data:   0%|          | 0/40 [00:00<?, ?files/s]
+Downloading data:   2%|▎         | 1/40 [00:08<05:22,  8.28s/files]
+Downloading data:   5%|▌         | 2/40 [00:13<04:14,  6.69s/files]
+Downloading data:   8%|▊         | 3/40 [00:18<03:25,  5.56s/files]
+Downloading data:  10%|█         | 4/40 [00:24<03:27,  5.75s/files]
+Downloading data:  12%|█▎        | 5/40 [00:28<02:59,  5.12s/files]
+Downloading data:  15%|█▌        | 6/40 [00:32<02:43,  4.80s/files]
+Downloading data:  18%|█▊        | 7/40 [00:36<02:31,  4.60s/files]
+Downloading data:  20%|██        | 8/40 [00:40<02:22,  4.46s/files]
+Downloading data:  22%|██▎       | 9/40 [00:44<02:15,  4.37s/files]
+Downloading data:  25%|██▌       | 10/40 [00:49<02:14,  4.48s/files]
+Downloading data:  28%|██▊       | 11/40 [00:54<02:17,  4.72s/files]
+Downloading data:  30%|███       | 12/40 [01:02<02:40,  5.72s/files]
+Downloading data:  32%|███▎      | 13/40 [01:06<02:20,  5.20s/files]
+Downloading data:  35%|███▌      | 14/40 [01:11<02:07,  4.92s/files]
+Downloading data:  38%|███▊      | 15/40 [01:15<01:57,  4.69s/files]
+Downloading data:  40%|████      | 16/40 [01:19<01:48,  4.54s/files]
+Downloading data:  42%|████▎     | 17/40 [01:29<02:24,  6.28s/files]
+Downloading data:  45%|████▌     | 18/40 [01:34<02:04,  5.67s/files]
+Downloading data:  48%|████▊     | 19/40 [01:38<01:54,  5.45s/files]
+Downloading data:  50%|█████     | 20/40 [01:43<01:40,  5.05s/files]
+Downloading data:  52%|█████▎    | 21/40 [01:48<01:37,  5.13s/files]
+Downloading data:  55%|█████▌    | 22/40 [01:52<01:28,  4.93s/files]
+Downloading data:  57%|█████▊    | 23/40 [01:58<01:25,  5.04s/files]
+Downloading data:  60%|██████    | 24/40 [02:04<01:25,  5.35s/files]
+Downloading data:  62%|██████▎   | 25/40 [02:08<01:16,  5.12s/files]
+Downloading data:  65%|██████▌   | 26/40 [02:13<01:08,  4.89s/files]
+Downloading data:  68%|██████▊   | 27/40 [02:17<01:00,  4.69s/files]
+Downloading data:  70%|███████   | 28/40 [02:21<00:54,  4.56s/files]
+Downloading data:  72%|███████▎  | 29/40 [02:26<00:49,  4.50s/files]
+Downloading data:  75%|███████▌  | 30/40 [02:30<00:44,  4.46s/files]
+Downloading data:  78%|███████▊  | 31/40 [02:34<00:39,  4.42s/files]
+Downloading data:  80%|████████  | 32/40 [02:39<00:35,  4.46s/files]
+Downloading data:  82%|████████▎ | 33/40 [02:43<00:31,  4.47s/files]
+Downloading data:  85%|████████▌ | 34/40 [02:49<00:28,  4.73s/files]
+Downloading data:  88%|████████▊ | 35/40 [02:54<00:23,  4.78s/files]
+Downloading data:  90%|█████████ | 36/40 [02:58<00:18,  4.58s/files]
+Downloading data:  92%|█████████▎| 37/40 [03:02<00:13,  4.56s/files]
+Downloading data:  95%|█████████▌| 38/40 [03:06<00:08,  4.49s/files]
+Downloading data:  98%|█████████▊| 39/40 [03:12<00:04,  4.71s/files]
+Downloading data: 100%|██████████| 40/40 [03:17<00:00,  4.95s/files]
+Downloading data: 100%|██████████| 40/40 [03:17<00:00,  4.94s/files]
+
+Generating train split:   0%|          | 0/117266 [00:00<?, ? examples/s]
+Generating train split:   3%|▎         | 2932/117266 [00:01<01:03, 1797.59 examples/s]
+Generating train split:   5%|▌         | 5864/117266 [00:03<01:00, 1850.47 examples/s]
+Generating train split:   8%|▊         | 8796/117266 [00:04<00:59, 1833.76 examples/s]
+Generating train split:  10%|█         | 11728/117266 [00:06<00:57, 1845.11 examples/s]
+Generating train split:  13%|█▎        | 14660/117266 [00:08<01:00, 1686.01 examples/s]
+Generating train split:  15%|█▌        | 17592/117266 [00:09<00:57, 1733.73 examples/s]
+Generating train split:  18%|█▊        | 20524/117266 [00:11<00:55, 1755.63 examples/s]
+Generating train split:  20%|██        | 23456/117266 [00:13<00:52, 1797.60 examples/s]
+Generating train split:  23%|██▎       | 26388/117266 [00:14<00:51, 1751.77 examples/s]
+Generating train split:  25%|██▌       | 29320/117266 [00:16<00:48, 1800.29 examples/s]
+Generating train split:  28%|██▊       | 32252/117266 [00:18<00:49, 1727.70 examples/s]
+Generating train split:  30%|███       | 35184/117266 [00:19<00:45, 1785.97 examples/s]
+Generating train split:  33%|███▎      | 38116/117266 [00:21<00:44, 1777.36 examples/s]
+Generating train split:  35%|███▌      | 41048/117266 [00:22<00:40, 1865.25 examples/s]
+Generating train split:  38%|███▊      | 43980/117266 [00:24<00:41, 1779.41 examples/s]
+Generating train split:  40%|████      | 46912/117266 [00:26<00:39, 1799.07 examples/s]
+Generating train split:  43%|████▎     | 49844/117266 [00:27<00:37, 1803.94 examples/s]
+Generating train split:  45%|████▌     | 52776/117266 [00:29<00:36, 1771.78 examples/s]
+Generating train split:  48%|████▊     | 55708/117266 [00:31<00:34, 1797.55 examples/s]
+Generating train split:  50%|█████     | 58640/117266 [00:32<00:32, 1795.13 examples/s]
+Generating train split:  53%|█████▎    | 61572/117266 [00:34<00:30, 1820.26 examples/s]
+Generating train split:  55%|█████▌    | 64504/117266 [00:35<00:28, 1867.36 examples/s]
+Generating train split:  58%|█████▊    | 67436/117266 [00:37<00:26, 1867.63 examples/s]
+Generating train split:  60%|██████    | 70368/117266 [00:39<00:25, 1838.95 examples/s]
+Generating train split:  63%|██████▎   | 73300/117266 [00:40<00:24, 1793.73 examples/s]
+Generating train split:  65%|██████▌   | 76232/117266 [00:42<00:23, 1766.18 examples/s]
+Generating train split:  68%|██████▊   | 79163/117266 [00:44<00:21, 1801.51 examples/s]
+Generating train split:  70%|███████   | 82094/117266 [00:45<00:20, 1736.99 examples/s]
+Generating train split:  73%|███████▎  | 85025/117266 [00:47<00:18, 1750.77 examples/s]
+Generating train split:  75%|███████▌  | 87956/117266 [00:51<00:23, 1255.52 examples/s]
+Generating train split:  78%|███████▊  | 90887/117266 [00:53<00:19, 1354.59 examples/s]
+Generating train split:  80%|████████  | 93818/117266 [00:54<00:16, 1460.34 examples/s]
+Generating train split:  83%|████████▎ | 96749/117266 [00:56<00:13, 1562.79 examples/s]
+Generating train split:  85%|████████▌ | 99680/117266 [00:58<00:11, 1538.57 examples/s]
+Generating train split:  88%|████████▊ | 102611/117266 [01:00<00:09, 1527.41 examples/s]
+Generating train split:  90%|█████████ | 105542/117266 [01:01<00:07, 1612.47 examples/s]
+Generating train split:  93%|█████████▎| 108473/117266 [01:03<00:05, 1648.35 examples/s]
+Generating train split:  95%|█████████▌| 111404/117266 [01:05<00:03, 1645.44 examples/s]
+Generating train split:  98%|█████████▊| 114335/117266 [01:06<00:01, 1734.95 examples/s]
+Generating train split: 100%|██████████| 117266/117266 [01:08<00:00, 1741.16 examples/s]
+Generating train split: 100%|██████████| 117266/117266 [01:08<00:00, 1709.76 examples/s]
+
+Generating val split:   0%|          | 0/4952 [00:00<?, ? examples/s]
+Generating val split:  50%|█████     | 2476/4952 [00:01<00:01, 1951.81 examples/s]
+Generating val split: 100%|██████████| 4952/4952 [00:02<00:00, 1889.73 examples/s]
+Generating val split: 100%|██████████| 4952/4952 [00:02<00:00, 1868.03 examples/s]
+[Stage 1] Dispersion Perm Pi computed across 21 blocks (score max/min ratio reduced via snake deal)
+  [V10 Stage 1 Embed Check] tile0_cos=0.98227 tile500_cos=0.98049 (PASS >= 0.975)
+[W1128 04:16:19.397977117 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 22151168, total: 23659151360).
+[W1128 04:16:48.859098369 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 15859712, total: 23659151360).
+  [V10 Stage2 L00/59] cos=0.99815 e_10of84=95.45% dt=38.7s
+  [V10 Stage2 L01/59] cos=0.99279 e_10of84=85.72% dt=38.6s
+  [V10 Stage2 L02/59] cos=0.99285 e_10of84=93.73% dt=33.9s
+  [V10 Stage2 L03/59] cos=0.99317 e_10of84=88.64% dt=33.8s
+[W1128 04:19:12.857840755 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L04/59] cos=0.99293 e_10of84=95.28% dt=34.2s
+[W1128 04:19:52.698706624 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 22151168, total: 23659151360).
+  [V10 Stage2 L05/59] cos=0.99584 e_10of84=89.97% dt=38.9s
+  [V10 Stage2 L06/59] cos=0.99687 e_10of84=98.9% dt=33.4s
+  [V10 Stage2 L07/59] cos=0.99683 e_10of84=84.46% dt=34.9s
+[W1128 04:21:37.190593605 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L08/59] cos=0.99493 e_10of84=82.79% dt=35.2s
+  [V10 Stage2 L09/59] cos=0.99582 e_10of84=81.51% dt=35.5s
+  [V10 Stage2 L10/59] cos=0.99629 e_10of84=97.31% dt=35.5s
+  [V10 Stage2 L11/59] cos=0.99700 e_10of84=98.65% dt=39.3s
+  [V10 Stage2 L12/59] cos=0.99685 e_10of84=87.46% dt=35.4s
+[W1128 04:24:44.002758677 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L13/59] cos=0.99649 e_10of84=91.57% dt=35.2s
+  [V10 Stage2 L14/59] cos=0.99618 e_10of84=89.95% dt=34.6s
+  [V10 Stage2 L15/59] cos=0.99572 e_10of84=78.78% dt=35.2s
+[W1128 04:26:31.530552458 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L16/59] cos=0.99489 e_10of84=83.65% dt=35.2s
+[W1128 04:27:12.073988536 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 22151168, total: 23659151360).
+  [V10 Stage2 L17/59] cos=0.99519 e_10of84=91.09% dt=40.3s
+  [V10 Stage2 L18/59] cos=0.99415 e_10of84=93.69% dt=35.0s
+  [V10 Stage2 L19/59] cos=0.99376 e_10of84=73.86% dt=35.3s
+  [V10 Stage2 L20/59] cos=0.99314 e_10of84=71.54% dt=37.0s
+[W1128 04:29:39.702738936 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L21/59] cos=0.99076 e_10of84=71.88% dt=35.5s
+[W1128 04:30:16.075700872 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L22/59] cos=0.98704 e_10of84=73.03% dt=35.6s
+[W1128 04:30:54.836449542 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 22151168, total: 23659151360).
+  [V10 Stage2 L23/59] cos=0.98427 e_10of84=58.92% dt=40.2s
+  [V10 Stage2 L24/59] cos=0.97648 e_10of84=58.21% dt=36.5s
+  [V10 Stage2 L25/59] cos=0.96748 e_10of84=52.26% dt=35.3s
+  [V10 Stage2 L26/59] cos=0.96133 e_10of84=53.24% dt=39.9s
+[W1128 04:33:30.487552253 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L27/59] cos=0.94655 e_10of84=50.66% dt=39.9s
+[W1128 04:34:10.755151825 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L28/59] cos=0.96253 e_10of84=50.51% dt=40.0s
+  [V10 Stage2 L29/59] cos=0.96595 e_10of84=45.46% dt=44.7s
+[W1128 04:35:35.674121311 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L30/59] cos=0.96674 e_10of84=60.05% dt=36.4s
+  [V10 Stage2 L31/59] cos=0.96943 e_10of84=63.2% dt=35.9s
+[W1128 04:36:53.082507646 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L32/59] cos=0.96995 e_10of84=50.49% dt=39.4s
+[W1128 04:37:31.488555822 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L33/59] cos=0.96599 e_10of84=63.82% dt=37.7s
+[W1128 04:38:06.919037402 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L34/59] cos=0.96377 e_10of84=75.13% dt=36.1s
+  [V10 Stage2 L35/59] cos=0.95831 e_10of84=68.55% dt=40.3s
+  [V10 Stage2 L36/59] cos=0.94634 e_10of84=59.82% dt=36.7s
+[W1128 04:40:01.840569086 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L37/59] cos=0.93178 e_10of84=59.36% dt=35.3s
+  [V10 Stage2 L38/59] cos=0.90155 e_10of84=60.72% dt=35.2s
+[W1128 04:41:14.837759873 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L39/59] cos=0.83030 e_10of84=68.69% dt=36.0s
+  [V10 Stage2 L40/59] cos=0.80853 e_10of84=74.04% dt=36.6s
+  [V10 Stage2 L41/59] cos=0.84202 e_10of84=75.2% dt=44.9s
+  [V10 Stage2 L42/59] cos=0.84645 e_10of84=75.47% dt=36.5s
+[W1128 04:43:54.201934727 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L43/59] cos=0.84330 e_10of84=84.59% dt=37.2s
+  [V10 Stage2 L44/59] cos=0.84236 e_10of84=88.93% dt=35.5s
+  [V10 Stage2 L45/59] cos=0.82959 e_10of84=86.58% dt=35.9s
+  [V10 Stage2 L46/59] cos=0.82082 e_10of84=88.05% dt=40.1s
+[W1128 04:46:28.867083345 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 22151168, total: 23659151360).
+  [V10 Stage2 L47/59] cos=0.83310 e_10of84=87.88% dt=41.1s
+[W1128 04:47:09.600632447 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L48/59] cos=0.84829 e_10of84=87.62% dt=40.3s
+[W1128 04:47:51.094348254 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L49/59] cos=0.83924 e_10of84=87.06% dt=40.5s
+  [V10 Stage2 L50/59] cos=0.82145 e_10of84=84.01% dt=36.2s
+  [V10 Stage2 L51/59] cos=0.72276 e_10of84=90.0% dt=36.3s
+[W1128 04:49:44.410936529 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 13762560, total: 23659151360).
+  [V10 Stage2 L52/59] cos=0.48845 e_10of84=90.06% dt=36.4s
+[W1128 04:50:20.464124135 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 22151168, total: 23659151360).
+  [V10 Stage2 L53/59] cos=0.62003 e_10of84=92.96% dt=40.9s
+  [V10 Stage2 L54/59] cos=0.63923 e_10of84=88.98% dt=40.1s
+  [V10 Stage2 L55/59] cos=0.63631 e_10of84=88.47% dt=40.0s
+  [V10 Stage2 L56/59] cos=0.59397 e_10of84=86.05% dt=35.8s
+  [V10 Stage2 L57/59] cos=0.54726 e_10of84=91.99% dt=35.9s
+  [V10 Stage2 L58/59] cos=0.65781 e_10of84=92.35% dt=46.0s
+  [V10 Stage2 L59/59] cos=0.76389 e_10of84=83.79% dt=51.6s
+[V12 Stage 2.5 Atlas E2E Init] dense_kl=5.1583 | cca_tier2_kl=5.9604 | l29_kl=23.2508 | l59_cos=0.76478 | top1=15.61% | pin_gpu=False mbs=8x2
+  [V12 E2E step 001/200] tr_kl=5.5157 mbs=8x2 dt=44.4s
+  [V12 E2E step 010/200] tr_kl=1.1528 mbs=8x2 dt=443.0s
+  [V12 E2E step 020/200] tr_kl=0.9772 mbs=8x2 dt=885.9s
+  [V12 E2E step 030/200] tr_kl=0.8691 mbs=8x2 dt=1328.7s
+  [V12 E2E step 040/200] tr_kl=0.8601 mbs=8x2 dt=1771.6s
+  [V12 E2E step 050/200] tr_kl=1.1220 dense_kl=1.1002 cca_tier2_kl=1.7949 l29_kl=2.9878 top1=57.44% dt=2305.3s [BEST]
+  [V12 E2E step 060/200] tr_kl=0.9682 mbs=8x2 dt=2734.0s
+  [V12 E2E step 070/200] tr_kl=1.0376 mbs=8x2 dt=3162.7s
+  [V12 E2E step 080/200] tr_kl=0.6334 mbs=8x2 dt=3591.5s
+  [V12 E2E step 090/200] tr_kl=0.7657 mbs=8x2 dt=4020.2s
+[W1128 06:08:12.992632799 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 20054016, total: 23659151360).
+  [V12 E2E step 100/200] tr_kl=0.8560 dense_kl=1.0329 cca_tier2_kl=1.3175 l29_kl=2.4787 top1=59.18% dt=4554.2s [BEST]
+[W1128 06:13:31.627126395 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 20054016, total: 23659151360).
+  [V12 E2E step 110/200] tr_kl=0.7596 mbs=8x2 dt=4983.3s
+  [V12 E2E step 120/200] tr_kl=0.5268 mbs=8x2 dt=5412.2s
+  [V12 E2E step 130/200] tr_kl=0.5058 mbs=8x2 dt=5841.0s
+  [V12 E2E step 140/200] tr_kl=0.5318 mbs=8x2 dt=6269.9s
+  [V12 E2E step 150/200] tr_kl=0.3298 dense_kl=0.9239 cca_tier2_kl=1.1951 l29_kl=2.3212 top1=62.93% dt=6803.7s [BEST]
+  [V12 E2E step 160/200] tr_kl=0.5073 mbs=8x2 dt=7232.5s
+  [V12 E2E step 170/200] tr_kl=0.4257 mbs=8x2 dt=7661.3s
+  [V12 E2E step 180/200] tr_kl=0.3444 mbs=8x2 dt=8090.2s
+  [V12 E2E step 190/200] tr_kl=0.4107 mbs=8x2 dt=8519.1s
+  [V12 E2E step 200/200] tr_kl=0.3482 dense_kl=0.8538 cca_tier2_kl=1.1316 l29_kl=2.2279 top1=63.58% dt=9053.0s [BEST]
+[V12 Stage 2.5 Done] dense_kl: 5.1583->0.8538 | cca_tier2_kl: 5.9604->1.1316 | top1: 15.61%->63.58%
+  [V10 Replay L00/59] crtr12_rec=0.750 hr8_rec=0.750
+  [V10 Replay L09/59] crtr12_rec=0.738 hr8_rec=0.869
+  [V10 Replay L19/59] crtr12_rec=0.660 hr8_rec=0.814
+  [V10 Replay L29/59] crtr12_rec=0.723 hr8_rec=0.750
+  [V10 Replay L39/59] crtr12_rec=0.814 hr8_rec=0.706
+  [V10 Replay L49/59] crtr12_rec=0.657 hr8_rec=0.826
+  [V10 Replay L59/59] crtr12_rec=0.909 hr8_rec=0.783
+
+Fetching 7 files:   0%|          | 0/7 [00:00<?, ?it/s]
+Fetching 7 files:  14%|█▍        | 1/7 [00:00<00:01,  3.81it/s]
+Fetching 7 files:  71%|███████▏  | 5/7 [00:00<00:00, 16.13it/s]
+Fetching 7 files: 100%|██████████| 7/7 [00:03<00:00,  2.10it/s]
+[W1128 07:42:24.684736859 CUDACachingAllocator.cpp:528] expandable_segments: memory mapping failed with OOM on device 0 while trying to map 20971520 bytes (free: 15859712, total: 23659151360).
+    [V10 Ast step 060/360] Val KL=3.7441 TargetSharedTop1=41.4%
+    [V10 Ast step 120/360] Val KL=3.0459 TargetSharedTop1=33.7%
+    [V10 Ast step 180/360] Val KL=2.2503 TargetSharedTop1=42.1%
+    [V10 Ast step 240/360] Val KL=2.4832 TargetSharedTop1=42.8%
+    [V10 Ast step 300/360] Val KL=2.2467 TargetSharedTop1=40.1%
+    [V10 Ast step 360/360] Val KL=2.0121 TargetSharedTop1=43.7%
+  [V10 Target-Shared Assistant] Val KL=51.4812->2.0121 | Top1Agree=1.3%->43.7%
+[01/22] packed Q2 body pre_projection.weight
+[02/22] packed Q2 body post_projection.weight
+[03/22] packed Q2 body model.layers.0.self_attn.q_proj.weight
+[04/22] packed Q2 body model.layers.0.self_attn.o_proj.weight
+[05/22] packed Q2 body model.layers.0.mlp.gate_proj.weight
+[06/22] packed Q2 body model.layers.0.mlp.up_proj.weight
+[07/22] packed Q2 body model.layers.0.mlp.down_proj.weight
+[08/22] packed Q2 body model.layers.1.self_attn.q_proj.weight
+[09/22] packed Q2 body model.layers.1.self_attn.o_proj.weight
+[10/22] packed Q2 body model.layers.1.mlp.gate_proj.weight
+[11/22] packed Q2 body model.layers.1.mlp.up_proj.weight
+[12/22] packed Q2 body model.layers.1.mlp.down_proj.weight
+[13/22] packed Q2 body model.layers.2.self_attn.q_proj.weight
+[14/22] packed Q2 body model.layers.2.self_attn.o_proj.weight
+[15/22] packed Q2 body model.layers.2.mlp.gate_proj.weight
+[16/22] packed Q2 body model.layers.2.mlp.up_proj.weight
+[17/22] packed Q2 body model.layers.2.mlp.down_proj.weight
+[18/22] packed Q2 body model.layers.3.self_attn.q_proj.weight
+[19/22] packed Q2 body model.layers.3.self_attn.o_proj.weight
+[20/22] packed Q2 body model.layers.3.mlp.gate_proj.weight
+[21/22] packed Q2 body model.layers.3.mlp.up_proj.weight
+[22/22] packed Q2 body model.layers.3.mlp.down_proj.weight
+[OK] Packed embed-free assistant body /content/v12_outputs/gemma4_31b_v12_assistant_body_q2.t16c (56,628,032 B / 54.00 MiB)
+[01/22] packed Q4 body pre_projection.weight
+[02/22] packed Q4 body post_projection.weight
+[03/22] packed Q4 body model.layers.0.self_attn.q_proj.weight
+[04/22] packed Q4 body model.layers.0.self_attn.o_proj.weight
+[05/22] packed Q4 body model.layers.0.mlp.gate_proj.weight
+[06/22] packed Q4 body model.layers.0.mlp.up_proj.weight
+[07/22] packed Q4 body model.layers.0.mlp.down_proj.weight
+[08/22] packed Q4 body model.layers.1.self_attn.q_proj.weight
+[09/22] packed Q4 body model.layers.1.self_attn.o_proj.weight
+[10/22] packed Q4 body model.layers.1.mlp.gate_proj.weight
+[11/22] packed Q4 body model.layers.1.mlp.up_proj.weight
+[12/22] packed Q4 body model.layers.1.mlp.down_proj.weight
+[13/22] packed Q4 body model.layers.2.self_attn.q_proj.weight
+[14/22] packed Q4 body model.layers.2.self_attn.o_proj.weight
+[15/22] packed Q4 body model.layers.2.mlp.gate_proj.weight
+[16/22] packed Q4 body model.layers.2.mlp.up_proj.weight
+[17/22] packed Q4 body model.layers.2.mlp.down_proj.weight
+[18/22] packed Q4 body model.layers.3.self_attn.q_proj.weight
+[19/22] packed Q4 body model.layers.3.self_attn.o_proj.weight
+[20/22] packed Q4 body model.layers.3.mlp.gate_proj.weight
+[21/22] packed Q4 body model.layers.3.mlp.up_proj.weight
+[22/22] packed Q4 body model.layers.3.mlp.down_proj.weight
+[OK] Packed embed-free assistant body /content/v12_outputs/gemma4_31b_v12_assistant_body_q4.t16c (106,894,144 B / 101.94 MiB)
+[Drive Verify] 9/9 SHA-256 checksums verified OK in /content/drive/MyDrive/gemma4_v12_atlas_cascade
+[V10 COMPLETE] elapsed=225.5 min | gemma4_31b_v12_atlas_cascade.t16c=6.2621 GiB | ast_top1=43.7%
+[Drive Verify] 9/9 SHA-256 checksums verified OK in /content/drive/MyDrive/gemma4_v12_atlas_cascade
+[V12 COMPLETE] gemma4_31b_v12_atlas_cascade.t16c=6.2621 GiB (delta=-12.24 MiB vs V10) | cores=16 | bypass=[16, 18, 40, 45]

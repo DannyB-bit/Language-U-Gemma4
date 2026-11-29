@@ -1,0 +1,47 @@
+[run31b] cfg d=5376 layers=60 ff=21504 heads=32/16 global_kv=4 hd=256/512 window=1024 softcap=Some(30.0) kv_quant=Glyph kv_lod=(4, 32, 0) keep_vis=false cold_mlps=0
+[run31b] weight_source=T16C native_ffi=/home/astronautshe/gemma4_verify/experiments/run270_rust/libneon_stream_accelerator.so mats=410 norms=585 body_bytes=5096518112 streamed_cold_bytes=0 vision_bytes=237253152 vision_deferred=true norm_bytes=5848496 embed_bytes=539492352 hybrid_qat=[] (0 B) kv_quant=Glyph
+[run31b] loaded C8DB /mnt/SHE-VAULT/gemma4_v8_0/gemma4_31b_v8_0_c8d.c8d: entries=5 norms=1 payload_bytes=11852352 cold_va=false native_tbi_hw=true
+[run31b] loaded GTA-LOD Zone 0 Shared Core /mnt/SHE-VAULT/gemma4_v8_0/gemma4_31b_v8_0_lod_shared.t16c: mats=168 (685.12 MiB pinned)
+[run31b] mapped 12 GTA-LOD Spatial District shards from /mnt/SHE-VAULT/gemma4_v8_0 (on-demand COLBLOCK streaming)
+[run31b] loaded DistrictRouter /mnt/SHE-VAULT/gemma4_v8_0/gemma4_31b_v8_0_pov_6sense_router.drtr: layers=60 districts=12 rank=64 sense_dim=32 base_top_k=2 (79.90 MB)
+[run31b] enabled V8.0 32D 6-Sense Player POV Cortex + Active Consensus Gate
+[run31b] enabled LM-head CS pruning: sieve_frac=0.000 norms_bytes=688128
+[run31b] loaded in 23.61s pinned_layers=60/60 pinned_bytes=5102366608 embed_bytes=539492352 vm=(Some(6699668), Some(6637844))
+[run31b] vision encoded 640x480 -> n_soft=266 in 918.45s warmed=235163648 vm_before=(Some(6699668), Some(6637844)) vm_warm=(Some(6844952), Some(6844952)) vm_enc=(Some(7045260), Some(6886172))
+[run31b] vision on-demand evicted 233590784 B after prefill (vm_after_evict=(Some(7045260), Some(6691664)))
+[run31b] prompt 293 tokens ids=[2, 105, 2364, 107, 255999, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880, 258880]
+[run31b] layer 00/60 done in 8.43s (pinned=true)
+[run31b] layer 05/60 done in 9.35s (pinned=true)
+[run31b] layer 14/60 done in 8.14s (pinned=true)
+[run31b] layer 29/60 done in 9.22s (pinned=true)
+[run31b] layer 44/60 done in 7.90s (pinned=true)
+[run31b] layer 59/60 done in 9.33s (pinned=true)
+[run31b] prefill done in 494.28s ssd_read_mb=2350.3 vm=(Some(7045260), Some(6784696))
+PREFILL_TOP5 [236776:"A"(27.578), 2267:"An"(21.892), 818:"The"(18.680), 902:"In"(18.561), 236780:"C"(17.631)]
+[STEP 0] id=236776 text="A"
+[run31b] decode step 0 in 12.05s vm=(Some(7045260), Some(6784708))
+[STEP 1] id=2764 text=" black"
+[run31b] decode step 1 in 12.33s vm=(Some(7045260), Some(6784708))
+[STEP 2] id=32979 text=" motorcycle"
+[run31b] decode step 2 in 12.30s vm=(Some(7045260), Some(6784708))
+[STEP 3] id=563 text=" is"
+[run31b] decode step 3 in 11.95s vm=(Some(7045260), Some(6784708))
+[STEP 4] id=46105 text=" parked"
+[run31b] decode step 4 in 12.02s vm=(Some(7045260), Some(6784708))
+[STEP 5] id=580 text=" on"
+[run31b] decode step 5 in 12.26s vm=(Some(7045260), Some(6785508))
+[STEP 6] id=496 text=" a"
+[run31b] decode step 6 in 12.02s vm=(Some(7045260), Some(6785508))
+[STEP 7] id=94767 text=" grassy"
+[run31b] decode step 7 in 11.99s vm=(Some(7045260), Some(6785508))
+[STEP 8] id=2433 text=" area"
+[run31b] decode step 8 in 12.40s vm=(Some(7045260), Some(6785508))
+[STEP 9] id=236761 text="."
+[run31b] decode step 9 in 12.26s vm=(Some(7045260), Some(6785508))
+[STEP 10] id=106 text="<turn|>"
+GEN31B ids=[236776, 2764, 32979, 563, 46105, 580, 496, 94767, 2433, 236761, 106]
+GEN31B text="A black motorcycle is parked on a grassy area.<turn|>"
+KV31B mode=Glyph raw_bytes=546078720 naive_bf16_bytes=273039360 compressed_bytes=81190400 glyph_tokens=16220 mid_tokens=0 exact_tokens=1960 shrink=6.73x shrink_vs_bf16=3.36x
+GTALOD31B active_districts=1870 total_districts=7392 district_dram_saved_pct=74.7%
+POV6SENSE31B layers_eval=660 mean_consensus=0.5550 clean=0 caution=630 rescue=30
+MEM31B pinned_bytes=5102366608 embed_bytes=539492352 ssd_read_bytes=24034171392 cs_skipped_blocks=0 lmhead_cs_skipped_blocks=7238 prefill_s=494.28 decode_s=121.59 vm_hwm_kb=Some(7045260) vm_rss_kb=Some(6785508)

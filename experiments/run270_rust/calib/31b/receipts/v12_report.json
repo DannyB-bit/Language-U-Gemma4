@@ -1,0 +1,133 @@
+{
+  "version": "V12-ATLAS-CORTICAL-CASCADE-DUAL-E2E-KL",
+  "revision": "v12.1_atlas_core_swap_cca_bypass_bhdr256",
+  "gpu": "NVIDIA L4",
+  "elapsed_s": 13492.07,
+  "t16c_bytes": 6723915520,
+  "t16c_gib": 6.2621,
+  "budget": {
+    "embed_bytes": 539492608,
+    "vision_bytes": 237253152,
+    "attn_bytes": 2231556864,
+    "mlp_bytes": 3698108928,
+    "low_rank_bytes": 14377120,
+    "total_t16c_bytes": 6720788672,
+    "total_t16c_gib": 6.2592,
+    "text_resident_gib": 6.0383,
+    "delta_vs_v10_mib": -12.24,
+    "tern5_cnt": 0,
+    "attn_1b_cnt": 0,
+    "mlp_2b_gauss_layers": 13,
+    "mlp_1b_rm_layers": 45,
+    "unprotected_cores": [],
+    "tier2_bypass_layers": [
+      16,
+      18,
+      40,
+      45
+    ],
+    "protected_core_layers": [
+      20,
+      24,
+      26,
+      27,
+      28,
+      29,
+      32,
+      33,
+      36,
+      41,
+      43,
+      46,
+      48,
+      49,
+      55,
+      59
+    ]
+  },
+  "colblock_mats": 401,
+  "l59_cos": 0.84461,
+  "e2e_stage2_5": {
+    "val_kl_before": 5.1583,
+    "val_kl_after": 0.8538,
+    "val_cca_tier2_kl_before": 5.9604,
+    "val_cca_tier2_kl_after": 1.1316,
+    "val_l29_kl_after": 2.2279,
+    "l59_cos_before": 0.76478,
+    "l59_cos_after": 0.82345,
+    "top1_agree_before": 0.1561,
+    "top1_agree_after": 0.6358,
+    "effective_micro_bs": 8,
+    "effective_grad_accum": 2,
+    "e2e_elapsed_s": 9158.78
+  },
+  "crtr_mean_recall": 0.72679,
+  "head_crtr_mean_recall": 0.74567,
+  "assistant_target_shared": {
+    "kl_before": 51.4812,
+    "kl_after": 2.0121,
+    "top1_before": 0.0129,
+    "top1_after": 0.4368
+  },
+  "bhdr256": {
+    "val_kl_before": 1.64481,
+    "val_kl_after": 0.16326,
+    "val_tok_acc_before": 0.0,
+    "val_tok_acc_after": 0.6028,
+    "heldout_beam_top1_acc": 0.6172
+  },
+  "artifacts": {
+    "gemma4_31b_v12_atlas_cascade.t16c": {
+      "bytes": 6723915520,
+      "sha256": "beac27aed05baa737462350edde128a247669ff3934b087f43e81eee8f800eb5"
+    },
+    "gemma4_31b_v12_router.crtr": {
+      "bytes": 21360516,
+      "sha256": "353216391247d0c31a5fcdbb1974b5f42eb953b373cd4adf372b0498d7016509"
+    },
+    "gemma4_31b_v12_head_router.crtr": {
+      "bytes": 10414116,
+      "sha256": "fcf5f782a0eebbac084313de10fa38476680053230b96faff06ac92d8e4afea0"
+    },
+    "gemma4_31b_v12_c8d.c8d": {
+      "bytes": 24,
+      "sha256": "12fd10ce4a4ebd2bf150d6bfb4c4c556e7e7b8eda674592a3a4e2c7c4b6bdf94"
+    },
+    "gemma4_31b_v12_assistant_body_q2.t16c": {
+      "bytes": 56628032,
+      "sha256": "d51066193b244e59f3ab91d97cc7fed3d992fca060e11db9f4d984654d2d6c69"
+    },
+    "gemma4_31b_v12_assistant_body_q4.t16c": {
+      "bytes": 106894144,
+      "sha256": "4f3ee0b96f69cd032aa7f68d49828bc4c9b1055aa790136cb0039664fa9986e1"
+    },
+    "gemma4_31b_v12_assistant.bhdr": {
+      "bytes": 1595996,
+      "sha256": "c9ced5e1ab20a60c8c893425ccf7128e864afd6beaf8c64081bae93484d7daad"
+    }
+  },
+  "protected_cognitive_core_layers": [
+    20,
+    24,
+    26,
+    27,
+    28,
+    29,
+    32,
+    33,
+    36,
+    41,
+    43,
+    46,
+    48,
+    49,
+    55,
+    59
+  ],
+  "tier2_bypass_layers": [
+    16,
+    18,
+    40,
+    45
+  ]
+}

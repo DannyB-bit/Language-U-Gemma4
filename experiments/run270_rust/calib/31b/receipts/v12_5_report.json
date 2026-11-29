@@ -1,0 +1,137 @@
+{
+  "version": "V12.5-ATLAS-CORTICAL-CASCADE-400STEP",
+  "revision": "v12.5_atlas_cascade_resume200_to_400_ast720_bhdr256",
+  "init_t16c": "/content/drive/MyDrive/gemma4_v12_atlas_cascade/gemma4_31b_v12_atlas_cascade.t16c",
+  "gpu": "NVIDIA L4",
+  "elapsed_s": 12756.02,
+  "t16c_bytes": 6723915520,
+  "t16c_gib": 6.2621,
+  "budget": {
+    "embed_bytes": 539492608,
+    "vision_bytes": 237253152,
+    "attn_bytes": 2231556864,
+    "mlp_bytes": 3698108928,
+    "low_rank_bytes": 14377120,
+    "total_t16c_bytes": 6720788672,
+    "total_t16c_gib": 6.2592,
+    "text_resident_gib": 6.0383,
+    "delta_vs_v10_mib": -12.24,
+    "tern5_cnt": 0,
+    "attn_1b_cnt": 0,
+    "mlp_2b_gauss_layers": 13,
+    "mlp_1b_rm_layers": 45,
+    "unprotected_cores": [],
+    "tier2_bypass_layers": [
+      16,
+      18,
+      40,
+      45
+    ],
+    "protected_core_layers": [
+      20,
+      24,
+      26,
+      27,
+      28,
+      29,
+      32,
+      33,
+      36,
+      41,
+      43,
+      46,
+      48,
+      49,
+      55,
+      59
+    ]
+  },
+  "colblock_mats": 401,
+  "l59_cos": 0.87728,
+  "e2e_stage2_5": {
+    "start_step": 200,
+    "end_step": 400,
+    "val_kl_before": 0.8538,
+    "val_kl_after": 0.8531,
+    "val_cca_tier2_kl_before": 1.1391,
+    "val_cca_tier2_kl_after": 1.0834,
+    "val_l29_kl_after": 2.0639,
+    "l59_cos_before": 0.82341,
+    "l59_cos_after": 0.85587,
+    "top1_agree_before": 0.6358,
+    "top1_agree_after": 0.638,
+    "effective_micro_bs": 8,
+    "effective_grad_accum": 2,
+    "e2e_elapsed_s": 9198.53
+  },
+  "crtr_mean_recall": 0.72762,
+  "head_crtr_mean_recall": 0.746,
+  "assistant_target_shared": {
+    "kl_before": 55.0468,
+    "kl_after": 2.6134,
+    "top1_before": 0.0211,
+    "top1_after": 0.5382,
+    "steps": 720
+  },
+  "bhdr256": {
+    "val_kl_before": 1.48962,
+    "val_kl_after": 0.19205,
+    "val_tok_acc_before": 0.0,
+    "val_tok_acc_after": 0.6208,
+    "heldout_beam_top1_acc": 0.7148
+  },
+  "protected_cognitive_core_layers": [
+    20,
+    24,
+    26,
+    27,
+    28,
+    29,
+    32,
+    33,
+    36,
+    41,
+    43,
+    46,
+    48,
+    49,
+    55,
+    59
+  ],
+  "tier2_bypass_layers": [
+    16,
+    18,
+    40,
+    45
+  ],
+  "artifacts": {
+    "gemma4_31b_v12_5_atlas_cascade.t16c": {
+      "bytes": 6723915520,
+      "sha256": "1446bd2a572f1b250f3e68799fdc8bc46cb6ce972a406eb70988420c21d8ddc0"
+    },
+    "gemma4_31b_v12_5_router.crtr": {
+      "bytes": 21360516,
+      "sha256": "b5edd51c0154bbf2e1fe1adf1508bcc584faa041d6d7abb343a1b62813dde6fd"
+    },
+    "gemma4_31b_v12_5_head_router.crtr": {
+      "bytes": 10414116,
+      "sha256": "6bcf9ad3d8d7d2d0129b956a5aa8c08b25b5141350834e4a0566348c73e929b3"
+    },
+    "gemma4_31b_v12_5_c8d.c8d": {
+      "bytes": 24,
+      "sha256": "12fd10ce4a4ebd2bf150d6bfb4c4c556e7e7b8eda674592a3a4e2c7c4b6bdf94"
+    },
+    "gemma4_31b_v12_5_assistant_body_q2.t16c": {
+      "bytes": 56628032,
+      "sha256": "ec428aca7a3cc8c055cdadf42929241d49449209da6482fac69ba0067aa60139"
+    },
+    "gemma4_31b_v12_5_assistant_body_q4.t16c": {
+      "bytes": 106894144,
+      "sha256": "7e2a39fc243ed9d980a9422bfffabde196e48ddd7e33b04f00adbe21154fd44a"
+    },
+    "gemma4_31b_v12_5_assistant.bhdr": {
+      "bytes": 1595996,
+      "sha256": "4145a70001c505fcd5a88a7143f1c124af9b5ac11b1565895d6e9808563aacef"
+    }
+  }
+}
