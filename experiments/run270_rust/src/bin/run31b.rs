@@ -2549,6 +2549,16 @@ impl Runtime31B {
                             *v *= ls;
                         }
                     }
+                    if apply_c8d_proj {
+                        if let Some(ref bank) = *c8d_bank {
+                            let gk1 = format!("{pfx}.glyph_bypass");
+                            let gk2 = format!("model.layers.{l}.glyph_bypass");
+                            if let Some(entry) = bank.entries.get(&gk1).or_else(|| bank.entries.get(&gk2)) {
+                                let x_in = states.clone();
+                                entry.apply_batch_into(&x_in, seq_len, &mut states, bank.native.as_ref(), threads, None)?;
+                            }
+                        }
+                    }
                     continue;
                 }
 
@@ -9086,5 +9096,56 @@ mod tests {
         assert!(!va_mirror_hit_supported(0, 1, 2));
         assert!(va_mirror_hit_supported(0, 2, 2));
         assert!(va_mirror_hit_supported(2, 3, 2));
+    }
+
+    #[test]
+    fn test_c8db_glyph_bypass_roundtrip() {
+        use run270_rust::cuneiform_tbi::{
+            Cuneiform6DRadicals, CuneiformBank, CuneiformBankEntryInput, CuneiformExpertInput,
+        };
+        let (d_out, d_in, rk, n_exp) = (32usize, 32usize, 4usize, 4usize);
+        let mut cents = vec![0.0f32; n_exp * 8];
+        for e in 0..n_exp {
+            cents[e * 8 + e] = 1.0;
+        }
+        let su: Vec<f32> = (0..d_out).map(|r| 0.02 * (r as f32 + 1.0)).collect();
+        let sv = vec![0.03f32; rk];
+        let u: Vec<i8> = (0..d_out * rk).map(|i| ((i as i32 % 13) - 6) as i8).collect();
+        let v: Vec<i8> = (0..rk * d_in).map(|i| ((i as i32 % 11) - 5) as i8).collect();
+        let rad = Cuneiform6DRadicals::from_axes(10, 14, 3, 7, 10, 0, 0);
+        let experts: Vec<CuneiformExpertInput<'_>> = (0..n_exp)
+            .map(|e| CuneiformExpertInput {
+                radicals: Cuneiform6DRadicals::from_axes(10, 14, 3, 7, 10, 0, e as u8),
+                su: &su,
+                sv: &sv,
+                u_i8: &u,
+                v_i8: &v,
+            })
+            .collect();
+        let mname = "model.language_model.layers.4.glyph_bypass".to_string();
+        let tmp = std::env::temp_dir().join("run31b_c8d_glyph_bypass_test.c8d");
+        let ein = CuneiformBankEntryInput {
+            name: mname.clone(),
+            d_out,
+            d_in,
+            rank: rk,
+            top_k: 2,
+            c6d: rad,
+            temperature: 0.5,
+            gate_scale: 1.0,
+            centroids: &cents,
+            experts,
+        };
+        CuneiformBank::write_file(&tmp, &[], &[ein]).unwrap();
+        let bank = CuneiformBank::load(&tmp, None, true, true).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let seq_len = 2usize;
+        let x: Vec<f32> = (0..seq_len * d_in).map(|i| ((i as f32) * 0.17).sin()).collect();
+        let mut states = x.clone();
+        let entry = bank.entries.get(&mname).expect("missing glyph_bypass entry");
+        entry.apply_batch_into(&x, seq_len, &mut states, None, 1, None).unwrap();
+        let delta: f32 = states.iter().zip(x.iter()).map(|(a, b)| (a - b).abs()).sum();
+        assert!(delta > 1e-3 && states.iter().all(|v| v.is_finite()), "expected finite non-zero glyph_bypass delta");
     }
 }
