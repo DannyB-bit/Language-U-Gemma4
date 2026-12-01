@@ -1361,7 +1361,6 @@ def run_stage2_quant_and_e2e_qat(
     h_mat_c = torch.from_numpy(h_np).to(device=device, dtype=dt_c)
     bits_tbl, lv_tbls = make_unpack_tables(device, dtype=dt_c)
     emb_eff_gpu = emb_eff.to(device=device, dtype=dt_c)
-    emb_raw_gpu = embed_w_cpu.to(device=device, dtype=dt_c)
 
     opt_q = torch.optim.AdamW(e2e_params, lr=8e-4, weight_decay=0.01)
     sched_q = torch.optim.lr_scheduler.CosineAnnealingLR(opt_q, T_max=max(1, qat_steps), eta_min=4e-5)
@@ -1372,40 +1371,47 @@ def run_stage2_quant_and_e2e_qat(
     cs_q_g, sn_q_g = make_rope_tables(seq_tr, cfg["theta_g"], int(round(cfg["hd_f"] * cfg["part_g"])), cfg["hd_f"], device)
 
     last_q_kl = 0.0
+    micro_bs_q = min(2, batch_seqs, n_tr)
+    n_acc_q = max(1, batch_seqs // micro_bs_q)
     for step in range(1, qat_steps + 1):
         opt_q.zero_grad()
-        idx = torch.randint(0, n_tr, (min(batch_seqs, n_tr),))
-        xb = train_data["input_ids"][idx].to(device, dtype=torch.long)
-        tk_idx = train_data["topk_idx"][idx].to(device)
-        tk_prob = train_data["topk_prob"][idx].to(device)
-        t1_b = train_data["top1"][idx].to(device, dtype=torch.long)
-
         do_sp = (step % 2 == 0)
         hk = V15_HEAD_TOP_P if do_sp else 1.0
         mk = V15_CRTR_TOP_P if do_sp else 1.0
+        kl_acc = ce_acc = 0.0
 
-        h = (F.embedding(xb, emb_eff_gpu) * cfg["escale"]).float()
-        for lyr in q_layers:
-            cs_r, sn_r = (cs_q_g, sn_q_g) if lyr["is_full"] else (cs_q_s, sn_q_s)
-            h = grad_checkpoint(
-                lambda x_in, _l=lyr, _cr=cs_r, _sr=sn_r: forward_q_layer(
-                    x_in, _l, cfg=cfg, cs_r=_cr, sn_r=_sr, bits_tbl=bits_tbl, lv_tbls=lv_tbls, h_mat=h_mat_c, head_keep_frac=hk, mlp_keep_frac=mk
-                ),
-                h,
-                use_reentrant=False,
-            )
-        hn = rmsn_fn(h, fn_q, cfg["eps"])
-        lgs = F.linear(hn.to(dt_c), emb_eff_gpu).float()
-        kl_q = compute_topk_kl_with_tail(lgs, tk_idx, tk_prob, softcap=cfg["softcap"], temp=1.3)
-        ce_q = F.cross_entropy(apply_softcap(lgs, cfg["softcap"]).reshape(-1, vocab_sz), t1_b.reshape(-1))
-        loss_q = kl_q + 0.10 * ce_q
-        loss_q.backward()
+        for _ in range(n_acc_q):
+            idx = torch.randint(0, n_tr, (micro_bs_q,))
+            xb = train_data["input_ids"][idx].to(device, dtype=torch.long)
+            tk_idx = train_data["topk_idx"][idx].to(device)
+            tk_prob = train_data["topk_prob"][idx].to(device)
+            t1_b = train_data["top1"][idx].to(device, dtype=torch.long)
+
+            h = (F.embedding(xb, emb_eff_gpu) * cfg["escale"]).float()
+            for lyr in q_layers:
+                cs_r, sn_r = (cs_q_g, sn_q_g) if lyr["is_full"] else (cs_q_s, sn_q_s)
+                h = grad_checkpoint(
+                    lambda x_in, _l=lyr, _cr=cs_r, _sr=sn_r: forward_q_layer(
+                        x_in, _l, cfg=cfg, cs_r=_cr, sn_r=_sr, bits_tbl=bits_tbl, lv_tbls=lv_tbls, h_mat=h_mat_c, head_keep_frac=hk, mlp_keep_frac=mk
+                    ),
+                    h,
+                    use_reentrant=False,
+                )
+            hn = rmsn_fn(h, fn_q, cfg["eps"])
+            lgs = F.linear(hn.to(dt_c), emb_eff_gpu).float()
+            kl_q = compute_topk_kl_with_tail(lgs, tk_idx, tk_prob, softcap=cfg["softcap"], temp=1.3)
+            ce_q = F.cross_entropy(apply_softcap(lgs, cfg["softcap"]).reshape(-1, vocab_sz), t1_b.reshape(-1))
+            loss_q = (kl_q + 0.10 * ce_q) / float(n_acc_q)
+            loss_q.backward()
+            kl_acc += float(kl_q.item()) / float(n_acc_q)
+            ce_acc += float(ce_q.item()) / float(n_acc_q)
+
         torch.nn.utils.clip_grad_norm_(e2e_params, 1.0)
         opt_q.step()
         sched_q.step()
-        last_q_kl = float(kl_q.item())
+        last_q_kl = kl_acc
         if step == 1 or step % max(1, qat_steps // 10) == 0 or step == qat_steps:
-            print(f"[V15 Stage2 STE QAT] step={step}/{qat_steps} sparse={do_sp} kl={last_q_kl:.4f} ce={float(ce_q.item()):.4f}", flush=True)
+            print(f"[V15 Stage2 STE QAT] step={step}/{qat_steps} sparse={do_sp} kl={last_q_kl:.4f} ce={ce_acc:.4f}", flush=True)
 
     # Gate 2 evaluation (quantized validation + live unseen quantized generation)
     @torch.no_grad()
@@ -1461,7 +1467,6 @@ def run_stage2_quant_and_e2e_qat(
         for s in q_samples:
             print(f"  Q: {s['prompt']!r} -> A: {s['output']!r}", flush=True)
 
-    del emb_raw_gpu
     return q_layers, fn_q, emb_pb, emb_eff_gpu, {
         "elapsed_s": round(time.time() - t0, 2),
         "qat_steps": qat_steps,
