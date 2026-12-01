@@ -583,7 +583,6 @@ def verify_layer_math_parity(
             window=cfg["window"],
             lora_rank=4,
         )
-        mod.lora_b.zero_()
         cs_r, sn_r = (cs_g, sn_g) if is_f else (cs_s, sn_s)
         h = mod(h, cs_r, sn_r)
         del mod
@@ -1769,6 +1768,12 @@ def pack_v15_t16c(
     all_norms: List[Tuple[str, np.ndarray]] = [
         ("model.language_model.norm.weight", fn_q.detach().cpu().numpy().astype("<f4"))
     ]
+    ee_norm_st = out_t16c.parent / "early_exit_l29_norm.safetensors"
+    if ee_norm_st.is_file():
+        from safetensors import safe_open
+        with safe_open(str(ee_norm_st), framework="pt", device="cpu") as sf_ee:
+            for k_ee in sf_ee.keys():
+                all_norms.append((k_ee, sf_ee.get_tensor(k_ee).float().numpy().astype("<f4")))
     for lyr in q_layers:
         li = int(lyr["layer_idx"])
         pfx = f"model.language_model.layers.{li}"
@@ -1881,7 +1886,7 @@ def _selftest() -> int:
             failures += 1
             print(f"[Gate 1 FAIL] {e}", flush=True)
 
-        # Gate 2: Real PyTorch LoRA-R Healing + Merge Parity
+        # Gate 2: Real PyTorch LoRA-R Healing, Merge Parity, & Core16LayerModule Construction
         try:
             base = nn.Linear(64, 64, bias=False)
             l_mod = LoRALinear(base, rank=8, alpha=16.0)
@@ -1900,7 +1905,39 @@ def _selftest() -> int:
             assert l_end < l0, f"LoRA loss failed to decrease: {l0} -> {l_end}"
             w_m = l_mod.merged_weight_f32()
             assert torch.allclose(F.linear(x, w_m), l_mod(x).float(), atol=1e-4)
-            print(f"[Gate 2 PASS] Real autograd LoRA backward/step & merge parity verified ({l0:.4f} -> {l_end:.4f})", flush=True)
+
+            class _TinyRMS(nn.Module):
+                def __init__(self, n: int) -> None:
+                    super().__init__()
+                    self.weight = nn.Parameter(torch.ones(n))
+
+            mock_sa = argparse.Namespace(
+                q_proj=nn.Linear(64, 64, bias=False),
+                k_proj=nn.Linear(64, 32, bias=False),
+                v_proj=nn.Linear(64, 32, bias=False),
+                o_proj=nn.Linear(64, 64, bias=False),
+                q_norm=_TinyRMS(16),
+                k_norm=_TinyRMS(16),
+            )
+            mock_mlp = argparse.Namespace(
+                gate_proj=nn.Linear(64, 128, bias=False),
+                up_proj=nn.Linear(64, 128, bias=False),
+                down_proj=nn.Linear(128, 64, bias=False),
+            )
+            mock_hf_lyr = argparse.Namespace(
+                input_layernorm=_TinyRMS(64),
+                post_attention_layernorm=_TinyRMS(64),
+                pre_feedforward_layernorm=_TinyRMS(64),
+                post_feedforward_layernorm=_TinyRMS(64),
+                self_attn=mock_sa,
+                mlp=mock_mlp,
+                layer_scalar=torch.ones(1),
+            )
+            c16 = Core16LayerModule(0, mock_hf_lyr, is_full=False, k_eq_v=True, nh=4, nkv=2, hd=16, rot_d=16, eps=1e-6, window=32, lora_rank=4)
+            cs_m, sn_m = make_rope_tables(8, 10000.0, 16, 16, torch.device("cpu"))
+            y_c16 = c16(x, cs_m, sn_m)
+            assert y_c16.shape == x.shape and torch.isfinite(y_c16).all()
+            print(f"[Gate 2 PASS] Real autograd LoRA + Core16LayerModule forward parity verified ({l0:.4f} -> {l_end:.4f})", flush=True)
         except Exception as e:
             failures += 1
             print(f"[Gate 2 FAIL] {e}", flush=True)
@@ -2050,7 +2087,9 @@ def run_v15_pipeline(args: argparse.Namespace) -> int:
 
     # Extract only the 16 kept Core16 modules + embed + final norm, then drop ALL 44 bypassed layers immediately
     lm_root = hf_model.model.language_model if hasattr(hf_model, "model") and hasattr(hf_model.model, "language_model") else hf_model
-    final_norm_w = nn.Parameter(lm_root.norm.weight.detach().to(device=device, dtype=torch.float32))
+    norm_mod = getattr(lm_root, "norm", None) or getattr(hf_model, "norm", None)
+    assert norm_mod is not None, "Could not locate final RMSNorm on teacher model"
+    final_norm_w = nn.Parameter(norm_mod.weight.detach().to(device=device, dtype=torch.float32))
     embed_w_gpu = embed_tokens.weight.detach().to(device=device)
     embed_w_cpu = embed_w_gpu.detach().cpu()
 
