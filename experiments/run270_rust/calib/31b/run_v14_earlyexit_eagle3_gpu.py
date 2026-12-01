@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
+import gc
 import hashlib
 import json
 import math
@@ -29,7 +30,7 @@ import struct
 import sys
 import tempfile
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -37,6 +38,72 @@ import torch.nn.functional as F
 
 V14_REVISION = "v14_0_earlyexit_l29_eagle3_fusion_mod_calib"
 MIRROR_DEPTHS = (0, 8, 20, 29)
+_SHIFTS_4B = tuple(range(0, 32, 4))
+
+
+def select_runtime_profile(model_id_arg: str, backend_arg: str, vram_gb: float) -> Tuple[str, str]:
+    """Select Gemma 4 31B HF model ID and weight backend from available GPU VRAM."""
+    if model_id_arg == "auto":
+        model_id = "google/gemma-4-31B-it" if vram_gb >= 72.0 else "google/gemma-4-31B-it-qat-w4a16-ct"
+    else:
+        model_id = model_id_arg
+
+    if backend_arg == "auto":
+        if "w4a16" in model_id.lower() or vram_gb < 72.0:
+            backend = "w4a16"
+        else:
+            backend = "bf16"
+    else:
+        backend = backend_arg
+    return model_id, backend
+
+
+class W4A16PackedLinear(nn.Module):
+    """GPU-resident 4-bit symmetric packed linear layer (~19.1 GiB for 31B W4A16 on L4)."""
+
+    def __init__(
+        self,
+        weight_packed: torch.Tensor,
+        weight_scale: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+        compute_dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        if weight_packed.ndim != 2 or weight_scale.ndim != 2:
+            raise ValueError("Expected 2D packed weight and scale tensors")
+        if weight_packed.shape[0] != weight_scale.shape[0]:
+            raise ValueError("Output dimension mismatch between packed weights and scales")
+        self.out_features = int(weight_packed.shape[0])
+        self.in_features = int(weight_packed.shape[1] * 8)
+        self.group_size = self.in_features // int(weight_scale.shape[1])
+        if self.group_size * int(weight_scale.shape[1]) != self.in_features:
+            raise ValueError("Scale column count must divide packed input features evenly")
+        self.compute_dtype = compute_dtype
+        self.register_buffer("weight_packed", weight_packed, persistent=True)
+        self.register_buffer("weight_scale", weight_scale.to(compute_dtype), persistent=True)
+        self.register_buffer(
+            "_shifts",
+            torch.tensor(_SHIFTS_4B, dtype=torch.int32, device=weight_packed.device),
+            persistent=False,
+        )
+        if bias is not None:
+            self.register_buffer("bias", bias.to(compute_dtype), persistent=True)
+        else:
+            self.bias = None
+
+    def dequant_weight(self) -> torch.Tensor:
+        shifts = self._shifts.to(self.weight_packed.device)
+        nibs = ((self.weight_packed.unsqueeze(-1).to(torch.int32) >> shifts) & 0xF) - 8
+        sc = self.weight_scale.to(self.compute_dtype)
+        w = nibs.reshape(self.out_features, sc.shape[1], self.group_size).to(self.compute_dtype) * sc.unsqueeze(-1)
+        return w.reshape(self.out_features, self.in_features)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.dequant_weight()
+        if w.dtype != x.dtype:
+            w = w.to(x.dtype)
+        b = self.bias.to(x.dtype) if self.bias is not None else None
+        return F.linear(x, w, b)
 
 
 class RMSNormWeight(nn.Module):
@@ -218,6 +285,144 @@ def atomic_sync_dir(src_dir: Path, dst_dir: Path, names: Sequence[str]) -> None:
         os.replace(tmp, dp)
 
 
+def _drop_vision_towers(model: nn.Module) -> None:
+    """Release unused vision modules from VRAM on text-only calibration runs."""
+    base = model.model if hasattr(model, "model") else model
+    for attr in ("vision_tower", "embed_vision", "multi_modal_projector"):
+        if hasattr(base, attr) and getattr(base, attr) is not None:
+            setattr(base, attr, None)
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _load_w4a16_model(model_id: str, compute_dtype: torch.dtype, device: torch.device) -> Tuple[nn.Module, Any]:
+    """Load `google/gemma-4-31B-it-qat-w4a16-ct` directly onto L4 VRAM (~19.1 GiB) without BF16 spike."""
+    from huggingface_hub import snapshot_download
+    from safetensors import safe_open
+    from transformers import AutoConfig, AutoProcessor, Gemma4ForConditionalGeneration
+
+    hf_token = os.environ.get("HF_TOKEN") or None
+    model_dir = Path(snapshot_download(model_id, token=hf_token, ignore_patterns=["*.bin", "*.pt"]))
+    processor = AutoProcessor.from_pretrained(str(model_dir))
+    cfg = AutoConfig.from_pretrained(str(model_dir))
+    with torch.device("meta"):
+        model = Gemma4ForConditionalGeneration._from_config(cfg, torch_dtype=compute_dtype)
+    _drop_vision_towers(model)
+
+    sf_files = sorted(model_dir.glob("*.safetensors"))
+    if not sf_files:
+        raise FileNotFoundError(f"No .safetensors files in {model_dir}")
+    sf_handles = [safe_open(str(p), framework="pt", device="cpu") for p in sf_files]
+    tensor_file: Dict[str, Any] = {}
+    for sf in sf_handles:
+        for k in sf.keys():
+            tensor_file[k] = sf
+
+    def _resolve_key(key: str) -> str:
+        if key in tensor_file:
+            return key
+        for alt_prefix in ("model.language_model.", "language_model.", "model."):
+            if key.startswith("model.language_model."):
+                cand = alt_prefix + key[len("model.language_model."):]
+                if cand in tensor_file:
+                    return cand
+        raise KeyError(f"Missing expected tensor {key} in {model_dir}")
+
+    def _has_key(key: str) -> bool:
+        try:
+            _resolve_key(key)
+            return True
+        except KeyError:
+            return False
+
+    def _get_t(key: str) -> torch.Tensor:
+        resolved = _resolve_key(key)
+        return tensor_file[resolved].get_tensor(resolved)
+
+    def _replace_w4_children(mod: nn.Module, prefix: str) -> None:
+        for child_name, child in list(mod.named_children()):
+            full = f"{prefix}.{child_name}" if prefix else child_name
+            pk_key = f"{full}.weight_packed"
+            if _has_key(pk_key):
+                pk = _get_t(pk_key).to(device)
+                sc = _get_t(f"{full}.weight_scale").to(device)
+                bias = _get_t(f"{full}.bias").to(device) if _has_key(f"{full}.bias") else None
+                setattr(mod, child_name, W4A16PackedLinear(pk, sc, bias=bias, compute_dtype=compute_dtype))
+            elif len(list(child.children())) > 0:
+                _replace_w4_children(child, full)
+
+    _replace_w4_children(model, "")
+    for p_name, _param in list(model.named_parameters()):
+        if _param.is_meta:
+            if p_name == "lm_head.weight" and not _has_key(p_name):
+                continue
+            data = _get_t(p_name).to(device=device, dtype=compute_dtype)
+            parts = p_name.split(".")
+            obj: Any = model
+            for part in parts[:-1]:
+                obj = getattr(obj, part)
+            setattr(obj, parts[-1], nn.Parameter(data, requires_grad=False))
+
+    for mod in model.modules():
+        if hasattr(mod, "inv_freq") and isinstance(mod.inv_freq, torch.Tensor) and mod.inv_freq.is_meta:
+            if hasattr(mod, "rope_init_fn") and hasattr(mod, "config"):
+                inv_freq, attn_sc = mod.rope_init_fn(mod.config, device=device)
+                mod.register_buffer("inv_freq", inv_freq, persistent=False)
+                if hasattr(mod, "attention_scaling"):
+                    mod.attention_scaling = attn_sc
+            elif hasattr(mod, "config"):
+                rebuilt = type(mod)(mod.config, device=device)
+                mod.load_state_dict(rebuilt.state_dict(), strict=False)
+                mod.to(device)
+    for b_name, _buf in list(model.named_buffers()):
+        if _buf.is_meta and _has_key(b_name):
+            data = _get_t(b_name).to(device=device)
+            parts = b_name.split(".")
+            obj: Any = model
+            for part in parts[:-1]:
+                obj = getattr(obj, part)
+            obj.register_buffer(parts[-1], data)
+
+    model.tie_weights()
+    leftover_meta = [
+        name for name, t in list(model.named_parameters()) + list(model.named_buffers())
+        if isinstance(t, torch.Tensor) and t.is_meta
+    ]
+    if leftover_meta:
+        raise RuntimeError(f"Unresolved meta tensors in W4A16 loader: {leftover_meta[:8]}")
+    model.eval()
+    return model, processor
+
+
+def load_teacher_model_and_tokenizer(
+    model_id: str,
+    backend: str,
+    device: torch.device,
+) -> Tuple[nn.Module, Any, str]:
+    """Load Gemma 4 31B cleanly via selected backend (`bf16` for A100, `w4a16` for L4)."""
+    from transformers import AutoProcessor, Gemma4ForConditionalGeneration
+
+    hf_token = os.environ.get("HF_TOKEN") or None
+    compute_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+    if backend == "w4a16":
+        model, processor = _load_w4a16_model(model_id, compute_dtype=compute_dtype, device=device)
+        tok = getattr(processor, "tokenizer", processor)
+        return model, tok, "w4a16_packed_bf16"
+
+    processor = AutoProcessor.from_pretrained(model_id, token=hf_token)
+    model = Gemma4ForConditionalGeneration.from_pretrained(
+        model_id,
+        token=hf_token,
+        torch_dtype=compute_dtype,
+        device_map={"": 0} if device.type == "cuda" else "cpu",
+    )
+    _drop_vision_towers(model)
+    model.eval()
+    tok = getattr(processor, "tokenizer", processor)
+    return model, tok, "bfloat16"
+
+
 def _find_lm_components(model: nn.Module) -> Tuple[nn.ModuleList, nn.Module, nn.Module, Optional[float]]:
     """Resolves Gemma 4 transformer layers, embed_tokens, lm_head, and final_logit_softcapping."""
     cfg = getattr(model, "config", None)
@@ -225,14 +430,12 @@ def _find_lm_components(model: nn.Module) -> Tuple[nn.ModuleList, nn.Module, nn.
     softcap = getattr(tc, "final_logit_softcapping", None)
 
     lm_root = model
-    if hasattr(model, "model"):
-        m_sub = getattr(model, "model")
-        if hasattr(m_sub, "language_model"):
-            lm_root = getattr(m_sub, "language_model")
-        elif hasattr(m_sub, "layers"):
-            lm_root = m_sub
+    if hasattr(model, "model") and hasattr(model.model, "language_model"):
+        lm_root = model.model.language_model
     elif hasattr(model, "language_model"):
-        lm_root = getattr(model, "language_model")
+        lm_root = model.language_model
+    elif hasattr(model, "model") and hasattr(model.model, "layers"):
+        lm_root = model.model
 
     layers = getattr(lm_root, "layers", None)
     embed_tokens = getattr(lm_root, "embed_tokens", None)
@@ -695,8 +898,16 @@ def _selftest() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
 
-        # Gate 1: Stream & Tensor Shape Integrity
+        # Gate 1: Stream & Tensor Shape Integrity (+ W4A16 & Auto-Profile Routing)
         try:
+            assert select_runtime_profile("auto", "auto", 22.5) == ("google/gemma-4-31B-it-qat-w4a16-ct", "w4a16")
+            assert select_runtime_profile("auto", "auto", 79.2) == ("google/gemma-4-31B-it", "bf16")
+            w4_pk = torch.zeros((4, 8), dtype=torch.int32)
+            w4_sc = torch.ones((4, 2), dtype=torch.float32)
+            w4_lin = W4A16PackedLinear(w4_pk, w4_sc, compute_dtype=torch.float32)
+            w4_out = w4_lin(torch.ones((2, 64), dtype=torch.float32))
+            assert w4_out.shape == (2, 4)
+
             ee_norm = RMSNormWeight(dim)
             ee_gate = EarlyExitConfidenceGate(dim)
             draft = Eagle3FusionDraftHead(dim, n_fusion_layers=4, n_heads=4)
@@ -706,7 +917,7 @@ def _selftest() -> int:
             assert ee_norm(x).shape == (bsz, seq_len, dim)
             assert ee_gate(x).shape == (bsz, seq_len)
             assert out.shape == (bsz, seq_len, dim)
-            print("[Gate 1 PASS] Tensor shape & stream integrity verified", flush=True)
+            print("[Gate 1 PASS] Tensor shape, W4A16 linear & auto-profile routing verified", flush=True)
         except Exception as e:
             failures += 1
             print(f"[Gate 1 FAIL] {e}", flush=True)
@@ -830,7 +1041,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default="all",
         help="Select V14 calibration stages to execute",
     )
-    ap.add_argument("--teacher-model", default="google/gemma-4-31b-it-qat-w4a16-ct")
+    ap.add_argument("--teacher-model", default="auto", help="'auto' (BF16 on A100 >=72G, W4A16 on L4) or HF repo ID")
+    ap.add_argument("--backend", choices=("auto", "bf16", "w4a16"), default="auto")
     ap.add_argument("--init-t16c", default="")
     ap.add_argument("--crtr-path", default="")
     ap.add_argument("--out-dir", default="/content/v14_outputs")
@@ -864,31 +1076,40 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
     torch.manual_seed(args.seed)
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    gpu_name = torch.cuda.get_device_name(0)
+    teacher_id, backend = select_runtime_profile(args.teacher_model, args.backend, vram_gb)
 
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    print(f"[V14] Loading tokenizer & teacher {args.teacher_model}...", flush=True)
-    tok = AutoTokenizer.from_pretrained(args.teacher_model)
-    model = AutoModelForCausalLM.from_pretrained(
-        args.teacher_model,
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
+    print(
+        f"[V14] Loading teacher={teacher_id} backend={backend} on {gpu_name} ({vram_gb:.2f} GiB VRAM)...",
+        flush=True,
     )
+    model, tok, active_backend = load_teacher_model_and_tokenizer(teacher_id, backend, device=device)
     layers, embed_tokens, lm_head, softcap = _find_lm_components(model)
     n_layers = len(layers)
     emb_w = embed_tokens.weight.detach().cpu()
     lm_w = lm_head.weight.detach().cpu()
 
+    cap_bs = 1 if vram_gb < 30.0 else 2
     train_ids, val_ids = _build_calib_prompts(tok, args.calib_seqs, args.seq_len, args.seed)
-    print(f"[V14] Capturing live teacher states (train={train_ids.shape[0]}, val={val_ids.shape[0]})...", flush=True)
-    train_data = collect_teacher_states(model, train_ids, layers, softcap, device=device)
-    val_data = collect_teacher_states(model, val_ids, layers, softcap, device=device)
+    print(
+        f"[V14] Capturing live teacher states (backend={active_backend}, bs={cap_bs}, train={train_ids.shape[0]}, val={val_ids.shape[0]})...",
+        flush=True,
+    )
+    train_data = collect_teacher_states(model, train_ids, layers, softcap, batch_size=cap_bs, device=device)
+    val_data = collect_teacher_states(model, val_ids, layers, softcap, batch_size=cap_bs, device=device)
 
     # Free teacher weights from VRAM before gradient-based optimization of V14 heads
     del model
+    gc.collect()
     torch.cuda.empty_cache()
 
-    report: Dict[str, object] = {"revision": V14_REVISION, "teacher": args.teacher_model}
+    report: Dict[str, object] = {
+        "revision": V14_REVISION,
+        "teacher": teacher_id,
+        "backend": active_backend,
+        "gpu": gpu_name,
+    }
     produced: List[Path] = []
 
     if args.mode in ("all", "early-exit"):
