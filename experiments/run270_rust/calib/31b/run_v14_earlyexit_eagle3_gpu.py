@@ -124,7 +124,7 @@ class RMSNormWeight(nn.Module):
 
 
 class EarlyExitConfidenceGate(nn.Module):
-    """Predicts probability that L29 argmax matches the full 60-layer teacher argmax."""
+    """Predicts probability that L29 exit argmax matches the full 60-layer teacher argmax."""
 
     def __init__(self, dim: int) -> None:
         super().__init__()
@@ -136,6 +136,20 @@ class EarlyExitConfidenceGate(nn.Module):
         z = self.proj(self.norm(h_l29.float())).squeeze(-1)
         temp = torch.exp(self.log_temp.clamp(-2.0, 2.0))
         return z / temp
+
+
+class EarlyExitL29Adapter(nn.Module):
+    """Zero-init low-rank residual alignment from L29 hidden space to L59 LM-head space."""
+
+    def __init__(self, dim: int, rank: int = 256) -> None:
+        super().__init__()
+        r = min(int(rank), int(dim))
+        self.down = nn.Linear(dim, r, bias=False)
+        self.up = nn.Linear(r, dim, bias=False)
+        nn.init.zeros_(self.up.weight)
+
+    def forward(self, h_norm: torch.Tensor) -> torch.Tensor:
+        return h_norm + self.up(F.gelu(self.down(h_norm.float()))).to(h_norm.dtype)
 
 
 class CausalDraftBlock(nn.Module):
@@ -603,18 +617,21 @@ def train_early_exit_l29(
     out_dir: Path,
     steps: int = 600,
     batch_seqs: int = 4,
-    lr: float = 3e-3,
+    lr: float = 2e-3,
     device: torch.device = torch.device("cuda"),
 ) -> Dict[str, object]:
-    """Trains L29 Early-Exit RMSNorm + Binary Confidence Gate on physical L29/L59 captures."""
+    """Trains L29 Early-Exit RMSNorm + Residual Adapter + Confidence Gate on physical captures."""
     from safetensors.torch import save_file
 
     d_mod = int(train_data["h_29"].shape[-1])
     norm_mod = RMSNormWeight(d_mod).to(device)
+    adapter_mod = EarlyExitL29Adapter(d_mod, rank=min(256, d_mod)).to(device)
     gate_mod = EarlyExitConfidenceGate(d_mod).to(device)
     lm_w = lm_head_weight.detach().to(device=device, dtype=torch.bfloat16)
 
-    opt_norm = torch.optim.AdamW(norm_mod.parameters(), lr=lr, weight_decay=0.01)
+    opt_norm = torch.optim.AdamW(
+        list(norm_mod.parameters()) + list(adapter_mod.parameters()), lr=lr, weight_decay=0.01
+    )
     sched_norm = torch.optim.lr_scheduler.CosineAnnealingLR(opt_norm, T_max=max(1, steps))
     opt_gate = torch.optim.AdamW(gate_mod.parameters(), lr=1e-3, weight_decay=0.01)
 
@@ -629,13 +646,13 @@ def train_early_exit_l29(
         top1_60 = train_data["top1"][idx].to(device=device, dtype=torch.long)
 
         opt_norm.zero_grad()
-        h_n = norm_mod(h29).to(torch.bfloat16)
+        h_n = adapter_mod(norm_mod(h29).float()).to(torch.bfloat16)
         logits_29 = F.linear(h_n, lm_w)
         kl = topk_kl_loss(logits_29, tk_idx, tk_prob, softcap=softcap)
         ce = F.cross_entropy(apply_softcap(logits_29.float(), softcap).view(-1, lm_w.shape[0]), top1_60.view(-1))
         loss = kl + 0.10 * ce
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(norm_mod.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(list(norm_mod.parameters()) + list(adapter_mod.parameters()), 1.0)
         opt_norm.step()
         sched_norm.step()
         last_loss = float(loss.item())
@@ -658,6 +675,7 @@ def train_early_exit_l29(
 
     # Held-out validation evaluation
     norm_mod.eval()
+    adapter_mod.eval()
     gate_mod.eval()
     val_scores: List[float] = []
     val_labels: List[int] = []
@@ -670,7 +688,8 @@ def train_early_exit_l29(
             tk_prob_v = val_data["topk_prob"][i : i + 1].to(device=device)
             top1_v = val_data["top1"][i : i + 1].to(device=device, dtype=torch.long)
 
-            logits_v = F.linear(norm_mod(h29_v).to(torch.bfloat16), lm_w)
+            h_nv = adapter_mod(norm_mod(h29_v).float()).to(torch.bfloat16)
+            logits_v = F.linear(h_nv, lm_w)
             val_kl_sum += float(topk_kl_loss(logits_v, tk_idx_v, tk_prob_v, softcap=softcap).item()) * h29_v.shape[1]
             agree = (logits_v.argmax(dim=-1) == top1_v).view(-1).tolist()
             probs = torch.sigmoid(gate_mod(h29_v)).view(-1).tolist()
@@ -696,12 +715,16 @@ def train_early_exit_l29(
             "revision": V14_REVISION,
             "dim": d_mod,
             "norm_weight": norm_mod.weight.detach().cpu().to(torch.bfloat16),
+            "adapter_state_dict": {k: v.detach().cpu().to(torch.bfloat16) for k, v in adapter_mod.state_dict().items()},
             "gate_state_dict": {k: v.detach().cpu() for k, v in gate_mod.state_dict().items()},
             "roc_auc": roc_auc,
             "sweep": sweep,
         },
         cls_path,
     )
+    del lm_w, norm_mod, adapter_mod, gate_mod, opt_norm, opt_gate, sched_norm
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     metrics = {
         "revision": V14_REVISION,
         "elapsed_s": round(time.time() - t0, 2),
@@ -724,7 +747,7 @@ def train_eagle3_fusion(
     softcap: Optional[float],
     out_dir: Path,
     steps: int = 1600,
-    batch_seqs: int = 4,
+    batch_seqs: int = 2,
     rollout_k: int = 3,
     lr: float = 4e-4,
     device: torch.device = torch.device("cuda"),
@@ -829,6 +852,9 @@ def train_eagle3_fusion(
         },
         ckpt_path,
     )
+    del emb_w, lm_w, draft, opt, sched
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     metrics = {
         "revision": V14_REVISION,
         "elapsed_s": round(time.time() - t0, 2),
@@ -1123,10 +1149,15 @@ def main() -> int:
     train_data = collect_teacher_states(model, train_ids, layers, softcap, batch_size=cap_bs, device=device)
     val_data = collect_teacher_states(model, val_ids, layers, softcap, batch_size=cap_bs, device=device)
 
-    # Free teacher weights from VRAM before gradient-based optimization of V14 heads
-    del model
+    # Free ALL teacher references (`layers` holds ~20 GiB of W4A16/BF16 GPU tensors!)
+    del layers, embed_tokens, lm_head, model
     gc.collect()
     torch.cuda.empty_cache()
+    if torch.cuda.is_available():
+        print(
+            f"[V14] Teacher freed: gpu_alloc={torch.cuda.memory_allocated() / (1024**3):.2f} GiB",
+            flush=True,
+        )
 
     report: Dict[str, object] = {
         "revision": V14_REVISION,
