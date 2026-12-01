@@ -647,35 +647,56 @@ def collect_v15_teacher_cache(
     buf_top1: List[torch.Tensor] = []
     total_seqs = int(input_ids.shape[0])
     t_stage0 = time.time()
+
+    def _run_batch(batch_ids: torch.Tensor) -> None:
+        batch = batch_ids.to(device)
+        captured.clear()
+        out = model(input_ids=batch, use_cache=False)
+        logits_all = out.logits
+        del out
+        seq_len_b = int(logits_all.shape[1])
+        chunk_ti: List[torch.Tensor] = []
+        chunk_tv: List[torch.Tensor] = []
+        for s0 in range(0, seq_len_b, 32):
+            s1 = min(s0 + 32, seq_len_b)
+            lg_c = apply_softcap(logits_all[:, s0:s1, :].float(), softcap)
+            top_lg, ti_c = torch.topk(lg_c, k=topk, dim=-1)
+            tv_c = F.softmax(top_lg, dim=-1)
+            tv_c = tv_c / tv_c.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+            chunk_ti.append(ti_c.cpu().to(torch.int32))
+            chunk_tv.append(tv_c.cpu().to(torch.float16))
+        del logits_all
+        ti = torch.cat(chunk_ti, dim=1) if len(chunk_ti) > 1 else chunk_ti[0]
+        tv = torch.cat(chunk_tv, dim=1) if len(chunk_tv) > 1 else chunk_tv[0]
+        buf_tk_idx.append(ti)
+        buf_tk_prob.append(tv)
+        buf_top1.append(ti[..., 0])
+        for idx in anchor_layers:
+            buf_h[idx].append(captured[idx])
+
+    cur_bs = max(1, int(batch_size))
     try:
         model.eval()
-        for start in range(0, total_seqs, batch_size):
-            batch = input_ids[start : start + batch_size].to(device)
-            captured.clear()
-            out = model(input_ids=batch, use_cache=False)
-            logits_all = out.logits
-            del out
-            seq_len_b = int(logits_all.shape[1])
-            chunk_ti: List[torch.Tensor] = []
-            chunk_tv: List[torch.Tensor] = []
-            for s0 in range(0, seq_len_b, 32):
-                s1 = min(s0 + 32, seq_len_b)
-                lg_c = apply_softcap(logits_all[:, s0:s1, :].float(), softcap)
-                top_lg, ti_c = torch.topk(lg_c, k=topk, dim=-1)
-                tv_c = F.softmax(top_lg, dim=-1)
-                tv_c = tv_c / tv_c.sum(dim=-1, keepdim=True).clamp_min(1e-9)
-                chunk_ti.append(ti_c.cpu().to(torch.int32))
-                chunk_tv.append(tv_c.cpu().to(torch.float16))
-            del logits_all
-            ti = torch.cat(chunk_ti, dim=1) if len(chunk_ti) > 1 else chunk_ti[0]
-            tv = torch.cat(chunk_tv, dim=1) if len(chunk_tv) > 1 else chunk_tv[0]
-            buf_tk_idx.append(ti)
-            buf_tk_prob.append(tv)
-            buf_top1.append(ti[..., 0])
-            for idx in anchor_layers:
-                buf_h[idx].append(captured[idx])
-            done = min(start + batch_size, total_seqs)
-            if done == batch_size or done % 32 == 0 or done >= total_seqs:
+        start = 0
+        while start < total_seqs:
+            end = min(start + cur_bs, total_seqs)
+            try:
+                _run_batch(input_ids[start:end])
+            except RuntimeError as exc:
+                if "out of memory" in str(exc).lower() and cur_bs > 1:
+                    captured.clear()
+                    gc.collect()
+                    if device.type == "cuda" and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    print(f"[V15 Stage 0] batch_size={cur_bs} OOM at seq {start}; latching singleton batch_size=1", flush=True)
+                    cur_bs = 1
+                    for k in range(start, end):
+                        _run_batch(input_ids[k : k + 1])
+                else:
+                    raise
+            done = end
+            start = end
+            if done <= cur_bs or done % 32 == 0 or done >= total_seqs:
                 dt = time.time() - t_stage0
                 vram_str = (
                     f"{torch.cuda.max_memory_allocated() / (1024**3):.2f} GiB"
@@ -683,7 +704,7 @@ def collect_v15_teacher_cache(
                     else "cpu"
                 )
                 print(
-                    f"[V15 Stage 0] cached {done}/{total_seqs} seqs | {dt:.1f}s ({dt / max(1, done):.2f}s/seq) | peak_vram={vram_str}",
+                    f"[V15 Stage 0] cached {done}/{total_seqs} seqs (bs={cur_bs}) | {dt:.1f}s ({dt / max(1, done):.2f}s/seq) | peak_vram={vram_str}",
                     flush=True,
                 )
     finally:
@@ -753,7 +774,7 @@ def greedy_generate_core16_bf16(
                     cs_r, sn_r = (cs_g, sn_g) if mod.is_full else (cs_s, sn_s)
                     h = mod(h, cs_r, sn_r, head_keep_frac=head_keep_frac, mlp_keep_frac=mlp_keep_frac)
                 hn = rmsn_fn(h[:, -1:, :], final_norm_w, cfg["eps"])
-                lgs = apply_softcap(F.linear(hn, embed_w), cfg["softcap"])
+                lgs = apply_softcap(F.linear(hn.to(embed_w.dtype), embed_w).float(), cfg["softcap"])
                 nxt = int(lgs.argmax(dim=-1).item())
                 gen_ids.append(nxt)
                 ids.append(nxt)
@@ -793,7 +814,7 @@ def evaluate_core16_bf16_val(
             cs_r, sn_r = (cs_g, sn_g) if mod.is_full else (cs_s, sn_s)
             h = mod(h, cs_r, sn_r, head_keep_frac=head_keep_frac, mlp_keep_frac=mlp_keep_frac)
         hn = rmsn_fn(h, final_norm_w, cfg["eps"])
-        lgs = apply_softcap(F.linear(hn, embed_w).float(), cfg["softcap"])
+        lgs = apply_softcap(F.linear(hn.to(embed_w.dtype), embed_w).float(), cfg["softcap"])
         pred = lgs.argmax(dim=-1)
         agree_hits += int((pred == t1).sum().item())
         ce_sum += float(F.cross_entropy(lgs[:, :-1].reshape(-1, cfg["vocab_size"]), xb[:, 1:].reshape(-1), reduction="sum").item())
@@ -874,7 +895,7 @@ def train_stage1_lora_healing(
                     anchor_cnt += 1
 
             hn = rmsn_fn(h, final_norm_w, cfg["eps"])
-            lgs = F.linear(hn, embed_w)
+            lgs = F.linear(hn.to(embed_w.dtype), embed_w).float()
             kl = compute_topk_kl_with_tail(lgs, tk_idx, tk_prob, softcap=cfg["softcap"], temp=1.5)
             ce = F.cross_entropy(apply_softcap(lgs.float(), cfg["softcap"]).reshape(-1, cfg["vocab_size"]), t1_b.reshape(-1))
             anc_mean = anchor_loss / float(max(1, anchor_cnt))
@@ -1013,20 +1034,23 @@ class _BitSerialLinearFn(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, sc, planes_u8, inv_s, h_mat, bits_tbl, lv_tbl, eff_bits):
-        dev, dt = x.device, x.dtype
+        dev, x_dt = x.device, x.dtype
+        dt = h_mat.dtype
         do, n_blks = sc.shape
         bsize = int(h_mat.shape[0])
+        x_dt_c = x if x_dt == dt else x.to(dt)
         p_dev = planes_u8 if planes_u8.device == dev else planes_u8.to(dev, non_blocking=True)
-        inv_dev = None if inv_s is None else (inv_s if inv_s.device == dev else inv_s.to(dev, non_blocking=True))
+        inv_dev = None if inv_s is None else inv_s.to(device=dev, dtype=dt, non_blocking=True)
         with torch.no_grad():
             units = unpack_planes_to_units(p_dev, do, bsize, bits_tbl, lv_tbl, eff_bits)
-            w_rot = units * sc.detach().to(units.dtype).unsqueeze(-1)
+            w_rot = units * sc.detach().to(dt).unsqueeze(-1)
             w = (w_rot.reshape(-1, bsize) @ h_mat).reshape(do, n_blks * bsize)
             if inv_dev is not None:
                 w = w * inv_dev.unsqueeze(0)
-            y = F.linear(x, w)
+            y = F.linear(x_dt_c, w)
             del units, w_rot, w
-        ctx.save_for_backward(x, sc)
+        ctx.save_for_backward(x_dt_c, sc)
+        ctx.x_dtype = x_dt
         ctx.planes_u8 = planes_u8
         ctx.inv_s = inv_s
         ctx.h_mat = h_mat
@@ -1038,23 +1062,24 @@ class _BitSerialLinearFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_y):
         x, sc = ctx.saved_tensors
-        dev, dt = x.device, x.dtype
+        dev = x.device
+        dt = ctx.h_mat.dtype
         do, n_blks = sc.shape
         bsize = int(ctx.h_mat.shape[0])
         di = n_blks * bsize
         p_dev = ctx.planes_u8 if ctx.planes_u8.device == dev else ctx.planes_u8.to(dev, non_blocking=True)
-        inv_dev = None if ctx.inv_s is None else (ctx.inv_s if ctx.inv_s.device == dev else ctx.inv_s.to(dev, non_blocking=True))
+        inv_dev = None if ctx.inv_s is None else ctx.inv_s.to(device=dev, dtype=dt, non_blocking=True)
         gy_f = grad_y.reshape(-1, do).to(dt)
         x_f = x.reshape(-1, di).to(dt)
         grad_x = grad_sc = None
         with torch.no_grad():
             units = unpack_planes_to_units(p_dev, do, bsize, ctx.bits_tbl, ctx.lv_tbl, ctx.eff_bits)
             if ctx.needs_input_grad[0]:
-                w_rot = units * sc.detach().to(units.dtype).unsqueeze(-1)
+                w_rot = units * sc.detach().to(dt).unsqueeze(-1)
                 w = (w_rot.reshape(-1, bsize) @ ctx.h_mat).reshape(do, di)
                 if inv_dev is not None:
                     w = w * inv_dev.unsqueeze(0)
-                grad_x = (gy_f @ w).reshape_as(x)
+                grad_x = (gy_f @ w).reshape_as(x).to(ctx.x_dtype)
                 del w_rot, w
             if ctx.needs_input_grad[1]:
                 x_s = x_f * inv_dev.unsqueeze(0) if inv_dev is not None else x_f
@@ -1548,7 +1573,7 @@ def run_stage2_quant_and_e2e_qat(
                     use_reentrant=False,
                 )
             hn = rmsn_fn(h, fn_q, cfg["eps"])
-            lgs = F.linear(hn.to(dt_c), emb_eff_gpu).float()
+            lgs = F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float()
             kl_q = compute_topk_kl_with_tail(lgs, tk_idx, tk_prob, softcap=cfg["softcap"], temp=1.3)
             ce_q = F.cross_entropy(apply_softcap(lgs, cfg["softcap"]).reshape(-1, vocab_sz), t1_b.reshape(-1))
             loss_q = (kl_q + 0.10 * ce_q) / float(n_acc_q)
@@ -1580,7 +1605,7 @@ def run_stage2_quant_and_e2e_qat(
                 cs_r, sn_r = (cs_vg, sn_vg) if lyr["is_full"] else (cs_vs, sn_vs)
                 h = forward_q_layer(h, lyr, cfg=cfg, cs_r=cs_r, sn_r=sn_r, bits_tbl=bits_tbl, lv_tbls=lv_tbls, h_mat=h_mat_c, head_keep_frac=head_f, mlp_keep_frac=mlp_f)
             hn = rmsn_fn(h, fn_q, cfg["eps"])
-            lgs = apply_softcap(F.linear(hn.to(dt_c), emb_eff_gpu).float(), cfg["softcap"])
+            lgs = apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
             ag_h += int((lgs.argmax(dim=-1) == t1).sum().item())
             ce_s += float(F.cross_entropy(lgs[:, :-1].reshape(-1, vocab_sz), xb[:, 1:].reshape(-1), reduction="sum").item())
             tc_n += int((b1 - b0) * (sv - 1))
@@ -1606,7 +1631,7 @@ def run_stage2_quant_and_e2e_qat(
                         cs_r, sn_r = (cs_gg, sn_gg) if lyr["is_full"] else (cs_gs, sn_gs)
                         h = forward_q_layer(h, lyr, cfg=cfg, cs_r=cs_r, sn_r=sn_r, bits_tbl=bits_tbl, lv_tbls=lv_tbls, h_mat=h_mat_c, head_keep_frac=V15_HEAD_TOP_P, mlp_keep_frac=V15_CRTR_TOP_P)
                     hn = rmsn_fn(h[:, -1:, :], fn_q, cfg["eps"])
-                    lgs = apply_softcap(F.linear(hn.to(dt_c), emb_eff_gpu).float(), cfg["softcap"])
+                    lgs = apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
                     nxt = int(lgs.argmax(dim=-1).item())
                     g_toks.append(nxt)
                     ids.append(nxt)
@@ -1766,7 +1791,7 @@ def _replay_quantized_capture_and_routers(
         b1 = min(b0 + 4, cap_seqs)
         hb = X_cur[b0:b1].to(device, dtype=torch.float32)
         hn = rmsn_fn(hb, fn_q, cfg["eps"])
-        lgs = apply_softcap(F.linear(hn.to(dt_c), emb_eff_gpu).float(), cfg["softcap"])
+        lgs = apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
         probs = F.softmax(lgs, dim=-1)
         tv, ti = torch.topk(probs, k=64, dim=-1)
         tv = tv / tv.sum(dim=-1, keepdim=True).clamp_min(1e-9)
@@ -2015,6 +2040,85 @@ def _selftest() -> int:
             y_c16 = c16(x, cs_m, sn_m)
             assert y_c16.shape == x.shape and torch.isfinite(y_c16).all()
             print(f"[Gate 2 PASS] Real autograd LoRA + Core16LayerModule forward parity verified ({l0:.4f} -> {l_end:.4f})", flush=True)
+
+            # Gate 2b: Mixed BF16/FP32 end-to-end Stage 1 + BitSerial STE parity (catches L4 dtype mismatches on CPU)
+            class _NS:
+                def __init__(self, **kw):
+                    self.__dict__.update(kw)
+
+            def _mk_w4_bf16(out_f: int, in_f: int) -> nn.Module:
+                wp_m = torch.randint(-(2**31), 2**31 - 1, (out_f, in_f // 8), dtype=torch.int32)
+                ws_m = torch.randn((out_f, in_f // 32), dtype=torch.bfloat16) * 0.05
+                return v14.W4A16PackedLinear(wp_m, ws_m, compute_dtype=torch.bfloat16)
+
+            def _nw(d: int) -> _NS:
+                return _NS(weight=torch.ones((d,), dtype=torch.float32))
+
+            mock_bf_lyr = _NS(
+                input_layernorm=_nw(64),
+                post_attention_layernorm=_nw(64),
+                pre_feedforward_layernorm=_nw(64),
+                post_feedforward_layernorm=_nw(64),
+                self_attn=_NS(
+                    q_norm=_nw(16),
+                    k_norm=_nw(16),
+                    q_proj=_mk_w4_bf16(64, 64),
+                    k_proj=_mk_w4_bf16(32, 64),
+                    v_proj=None,
+                    o_proj=_mk_w4_bf16(64, 64),
+                ),
+                mlp=_NS(
+                    gate_proj=_mk_w4_bf16(128, 64),
+                    up_proj=_mk_w4_bf16(128, 64),
+                    down_proj=_mk_w4_bf16(64, 128),
+                ),
+            )
+            c16_bf = Core16LayerModule(59, mock_bf_lyr, is_full=True, k_eq_v=True, nh=4, nkv=2, hd=16, rot_d=4, eps=1e-6, window=32, lora_rank=4, lora_alpha=4.0)
+            for pname, p in c16_bf.named_parameters():
+                if "lora_" in pname:
+                    p.data = p.data.to(torch.bfloat16)
+            emb_bf = torch.randn((32, 64), dtype=torch.bfloat16) * 0.1
+            fn_fp32 = nn.Parameter(torch.ones((64,), dtype=torch.float32))
+            cfg_bf = {
+                "d_mod": 64, "vocab_size": 32, "eps": 1e-6, "escale": 8.0, "softcap": 30.0,
+                "nh": 4, "nkv_s": 2, "nkv_f": 2, "hd_s": 16, "hd_f": 16, "part_l": 0.25, "part_g": 0.25,
+                "theta_l": 1e4, "theta_g": 1e6, "window": 32, "k_eq_v": True,
+            }
+            tr_bf = {
+                "input_ids": torch.randint(0, 32, (2, 16)),
+                "topk_idx": torch.randint(0, 32, (2, 16, 8)),
+                "topk_prob": torch.full((2, 16, 8), 0.125, dtype=torch.float16),
+                "top1": torch.randint(0, 32, (2, 16)),
+                "h_59": torch.randn((2, 16, 64), dtype=torch.bfloat16),
+            }
+
+            class _MockTok:
+                def encode(self, s, add_special_tokens=True):
+                    return [1, 2, 3, 4]
+                def decode(self, ids, skip_special_tokens=False):
+                    return "ok"
+
+            with tempfile.TemporaryDirectory() as td_bf:
+                s1_bf = train_stage1_lora_healing(
+                    nn.ModuleList([c16_bf]), emb_bf, fn_fp32, tr_bf, tr_bf, cfg_bf, (59,), Path(td_bf),
+                    steps=2, batch_seqs=2, sparse_tail_steps=1, tokenizer=_MockTok(),
+                )
+                assert math.isfinite(s1_bf["val_dense"]["val_ppl"]) and len(s1_bf["samples"]) > 0
+
+            # Also verify _BitSerialLinearFn forward+backward with bfloat16 tables & float32 inv_s/sc
+            bits_bf, lvs_bf = make_unpack_tables(torch.device("cpu"), dtype=torch.bfloat16)
+            h_bf = torch.from_numpy(pa.make_sylvester_hadamard(64)).to(torch.bfloat16)
+            pb_bf, sc_bf_init, _ = _pack_u8_bitplanes_cpu(torch.randn((64, 64), dtype=torch.float32) * 0.1, 64, 5)
+            pl_bf = extract_planes_u8(pb_bf, 64, 64, 64, 5)
+            sc_bf = nn.Parameter(sc_bf_init.clone().to(torch.float32))
+            inv_bf_f32 = torch.ones((64,), dtype=torch.float32) * 0.9
+            x_bf_in = torch.randn((2, 8, 64), dtype=torch.float32, requires_grad=True)
+            y_bf_out = _BitSerialLinearFn.apply(x_bf_in.to(torch.bfloat16), sc_bf, pl_bf, inv_bf_f32, h_bf, bits_bf, lvs_bf[5], 2)
+            assert y_bf_out.dtype == torch.bfloat16
+            F.linear(y_bf_out.float().to(emb_bf.dtype), emb_bf).float().pow(2).sum().backward()
+            assert sc_bf.grad is not None and torch.isfinite(sc_bf.grad).all()
+            assert x_bf_in.grad is not None and torch.isfinite(x_bf_in.grad).all()
+            print("[Gate 2b PASS] Mixed BF16/FP32 Stage 1 backward, val, gen & BitSerial STE inv_s parity verified", flush=True)
         except Exception as e:
             failures += 1
             print(f"[Gate 2 FAIL] {e}", flush=True)
@@ -2173,10 +2277,42 @@ def run_v15_pipeline(args: argparse.Namespace) -> int:
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
 
-    cap_bs = 1 if vram_gb < 30.0 else 2
-    print(f"[V15 Stage 0] Caching 60L teacher states & Top-64 logits (train={train_ids.shape[0]}, val={val_ids.shape[0]}, chunked_w4={patched_w4})...", flush=True)
-    train_data = collect_v15_teacher_cache(hf_model, train_ids, layers, softcap, anchor_layers, topk=64, batch_size=cap_bs, device=device)
-    val_data = collect_v15_teacher_cache(hf_model, val_ids, layers, softcap, anchor_layers, topk=64, batch_size=cap_bs, device=device)
+    stage0_cache_p = out_dir / "v15_stage0_cache.pt"
+    cache_sig = {
+        "revision": V15_REVISION,
+        "teacher_id": str(teacher_id),
+        "calib_seqs": int(args.calib_seqs),
+        "seq_len": int(args.seq_len),
+        "seed": int(args.seed),
+        "anchor_layers": list(anchor_layers),
+        "n_train": int(train_ids.shape[0]),
+        "n_val": int(val_ids.shape[0]),
+    }
+    train_data = val_data = None
+    if stage0_cache_p.exists():
+        try:
+            ck = torch.load(stage0_cache_p, map_location="cpu", weights_only=False)
+            if (
+                ck.get("sig") == cache_sig
+                and torch.equal(ck["train_data"]["input_ids"], train_ids)
+                and torch.equal(ck["val_data"]["input_ids"], val_ids)
+            ):
+                train_data = ck["train_data"]
+                val_data = ck["val_data"]
+                print(f"[V15 Stage 0] Loaded cached 60L teacher states from {stage0_cache_p}", flush=True)
+            del ck
+        except Exception as exc:
+            print(f"[V15 Stage 0 Cache Miss] {exc}", flush=True)
+
+    if train_data is None or val_data is None:
+        cap_bs = 2
+        print(f"[V15 Stage 0] Caching 60L teacher states & Top-64 logits (train={train_ids.shape[0]}, val={val_ids.shape[0]}, bs={cap_bs}, chunked_w4={patched_w4})...", flush=True)
+        train_data = collect_v15_teacher_cache(hf_model, train_ids, layers, softcap, anchor_layers, topk=64, batch_size=cap_bs, device=device)
+        val_data = collect_v15_teacher_cache(hf_model, val_ids, layers, softcap, anchor_layers, topk=64, batch_size=cap_bs, device=device)
+        tmp_cache_p = out_dir / ".v15_stage0_cache.pt.tmp"
+        torch.save({"sig": cache_sig, "train_data": train_data, "val_data": val_data}, tmp_cache_p)
+        os.replace(tmp_cache_p, stage0_cache_p)
+        print(f"[V15 Stage 0] Saved reusable local teacher cache -> {stage0_cache_p}", flush=True)
     gc.collect()
     torch.cuda.empty_cache()
 
