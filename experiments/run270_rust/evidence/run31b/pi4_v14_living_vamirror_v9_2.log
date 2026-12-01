@@ -1,0 +1,172 @@
+=== V9.2 PROCESS 1: COLD + SAVE VAM1 ===
+[run31b] cfg d=5376 layers=60 ff=21504 heads=32/16 global_kv=4 hd=256/512 window=1024 softcap=Some(30.0) kv_quant=GlyphLod kv_lod=(4, 32, 192) keep_vis=false cold_mlps=0
+[run31b] weight_source=T16C native_ffi=/home/astronautshe/gemma4_verify/experiments/run270_rust/libneon_stream_accelerator.so mats=410 norms=585 body_bytes=6069439328 streamed_cold_bytes=0 vision_bytes=237253152 vision_deferred=true norm_bytes=5848496 embed_bytes=539492352 hybrid_qat=[] (0 B) kv_quant=GlyphLod
+[run31b] pre-router text-only vision evicted 233631744 B (vm=(Some(6558284), Some(6549008)))
+[run31b] loaded C8DB /mnt/SHE-VAULT/gemma4_v9_2/gemma4_31b_v9_2_c8d.c8d: entries=3 norms=1 payload_bytes=9071552 cold_va=false native_tbi_hw=true
+[run31b] configured Row-Major AND+VCNT activation bits = 6
+[run31b] enabled LM-head CS pruning: sieve_frac=0.050 norms_bytes=688128
+[run31b] loaded in 35.72s pinned_layers=60/60 pinned_bytes=6075287824 embed_bytes=539492352 vm=(Some(6807364), Some(6741652))
+[run31b] VA Mirror Cascade active: va_reserved_gib=32.00 l29=true max_hamming=4 max_streak=8 min_support=1
+[run31b] VA Mirror checkpoint /tmp/v92_living_brain.vam does not exist yet; starting fresh arena
+SERVER31B_READY
+=== BATCH_PROMPT 1/stdin prompt="What is the capital of France?" ===
+[run31b] prompt 20 tokens ids=[2, 105, 2364, 107, 3689, 563, 506, 5279, 529, 7001, 236881, 106, 107, 105, 4368, 107, 100, 45518, 107, 101]
+[run31b] layer 00/60 done in 0.53s (pinned=true)
+[run31b] layer 05/60 done in 0.57s (pinned=true)
+[run31b] layer 14/60 done in 0.51s (pinned=true)
+[run31b] layer 29/60 done in 0.58s (pinned=true)
+[run31b] layer 44/60 done in 0.53s (pinned=true)
+[run31b] layer 59/60 done in 0.56s (pinned=true)
+[run31b] prefill done in 28.07s ssd_read_mb=0.0 vm=(Some(6807364), Some(6802032))
+PREFILL_TOP5 [1509:"It"(27.752), 22515:"Based"(24.181), 83033:"Assuming"(23.178), 236777:"I"(22.703), 818:"The"(22.517)]
+[STEP 0] id=1509 text="It"
+[run31b] va_mirror_l29 step 0 MISS (flush k_mid=1 k_top=1) in 2.51s vm=(Some(6807364), Some(6802064))
+[STEP 1] id=140 text="    "
+[run31b] va_mirror_l29 step 1 MISS (flush k_mid=1 k_top=1) in 2.48s vm=(Some(6807364), Some(6802096))
+[STEP 2] id=236751 text="s"
+[run31b] va_mirror_l29 step 2 HIT dist=3 support=1 streak=1 in 1.183s
+[STEP 3] id=236751 text="s"
+[run31b] va_mirror_l29 step 3 MISS (flush k_mid=1 k_top=2) in 3.01s vm=(Some(6807364), Some(6802116))
+[STEP 4] id=496 text=" a"
+[run31b] va_mirror_l29 step 4 HIT dist=3 support=1 streak=1 in 1.223s
+[STEP 5] id=140 text="    "
+[run31b] va_mirror step 5 HIT dist=2 support=1 streak=2 in 0.375s
+[STEP 6] id=236751 text="s"
+[run31b] va_mirror step 6 HIT dist=4 support=1 streak=3 in 0.382s
+[STEP 7] id=496 text=" a"
+[run31b] va_mirror_l29 step 7 MISS (flush k_mid=3 k_top=4) in 4.71s vm=(Some(6807364), Some(6802136))
+[STEP 8] id=503 text=" s"
+[run31b] va_mirror step 8 HIT dist=2 support=1 streak=1 in 0.388s
+[STEP 9] id=496 text=" a"
+[run31b] va_mirror step 9 HIT dist=1 support=1 streak=2 in 0.375s
+[STEP 10] id=503 text=" s"
+[run31b] va_mirror step 10 HIT dist=4 support=1 streak=3 in 0.386s
+[STEP 11] id=496 text=" a"
+[run31b] va_mirror step 11 HIT dist=1 support=1 streak=4 in 0.532s
+[STEP 12] id=503 text=" s"
+[run31b] va_mirror_l29 step 12 HIT dist=0 support=1 streak=5 in 3.019s
+[STEP 13] id=503 text=" s"
+[run31b] va_mirror_l29 step 13 HIT dist=2 support=1 streak=6 in 1.218s
+[STEP 14] id=503 text=" s"
+[run31b] va_mirror_l29 step 14 HIT dist=3 support=1 streak=7 in 1.210s
+[STEP 15] id=503 text=" s"
+VAMIRROR31B hits=6 l29_hits=5 misses=4 l29_misses=4 hit_rate=0.733 faulted_kb=104 writes=8 max_hamming=4 max_streak=8
+GEN31B ids=[1509, 140, 236751, 236751, 496, 140, 236751, 496, 503, 496, 503, 496, 503, 503, 503, 503]
+GEN31B text="It    ss a    s a s a s a s s s s"
+KV31B mode=GlyphLod raw_bytes=56770560 naive_bf16_bytes=28385280 compressed_bytes=54965760 glyph_tokens=0 mid_tokens=75 exact_tokens=1815 shrink=1.03x shrink_vs_bf16=0.52x
+MEM31B pinned_bytes=6075287824 embed_bytes=539492352 ssd_read_bytes=0 cs_skipped_blocks=0 lmhead_cs_skipped_blocks=1505142 prefill_s=28.07 decode_s=23.01 vm_hwm_kb=Some(6807364) vm_rss_kb=Some(6802136)
+VAMIRROR31B_SAVED path=/tmp/v92_living_brain.vam pages=26 bytes=106744 writes=8
+SERVER31B_DONE prompt_idx=0
+=== BATCH_PROMPT 2/stdin prompt="What is 2 + 2?" ===
+[run31b] prompt 21 tokens ids=[2, 105, 2364, 107, 3689, 563, 236743, 236778, 900, 236743, 236778, 236881, 106, 107, 105, 4368, 107, 100, 45518, 107, 101]
+[run31b] layer 00/60 done in 0.56s (pinned=true)
+[run31b] layer 05/60 done in 0.62s (pinned=true)
+[run31b] layer 14/60 done in 0.56s (pinned=true)
+[run31b] layer 29/60 done in 0.61s (pinned=true)
+[run31b] layer 44/60 done in 0.52s (pinned=true)
+[run31b] layer 59/60 done in 0.60s (pinned=true)
+[run31b] prefill done in 29.38s ssd_read_mb=0.0 vm=(Some(6807364), Some(6802136))
+PREFILL_TOP5 [1018:"**"(19.766), 11634:"Two"(14.228), 1437:"the"(14.215), 48:"<|tool_call>"(13.900), 236774:"T"(13.497)]
+[STEP 0] id=1018 text="**"
+[run31b] va_mirror_l29 step 0 MISS (flush k_mid=1 k_top=1) in 2.52s vm=(Some(6807364), Some(6802148))
+[STEP 1] id=236812 text="4"
+[run31b] va_mirror_l29 step 1 MISS (flush k_mid=1 k_top=1) in 2.49s vm=(Some(6807364), Some(6802172))
+[STEP 2] id=1018 text="**"
+[run31b] va_mirror step 2 HIT dist=4 support=1 streak=1 in 0.374s
+[STEP 3] id=236812 text="4"
+[run31b] va_mirror_l29 step 3 MISS (flush k_mid=2 k_top=2) in 3.45s vm=(Some(6807364), Some(6802188))
+[STEP 4] id=106 text="<turn|>"
+VAMIRROR31B hits=1 l29_hits=0 misses=3 l29_misses=3 hit_rate=0.250 faulted_kb=156 writes=14 max_hamming=4 max_streak=8
+GEN31B ids=[1018, 236812, 1018, 236812, 106]
+GEN31B text="**4**4<turn|>"
+KV31B mode=GlyphLod raw_bytes=45056000 naive_bf16_bytes=22528000 compressed_bytes=45056000 glyph_tokens=0 mid_tokens=0 exact_tokens=1500 shrink=1.00x shrink_vs_bf16=0.50x
+MEM31B pinned_bytes=6075287824 embed_bytes=539492352 ssd_read_bytes=0 cs_skipped_blocks=0 lmhead_cs_skipped_blocks=1204068 prefill_s=29.38 decode_s=8.84 vm_hwm_kb=Some(6807364) vm_rss_kb=Some(6802188)
+VAMIRROR31B_SAVED path=/tmp/v92_living_brain.vam pages=39 bytes=160096 writes=14
+SERVER31B_DONE prompt_idx=1
+=== V9.2 CKPT FILE ===
+-rw-rw-r-- 1 astronautshe astronautshe 157K Dec  1 05:14 /tmp/v92_living_brain.vam
+=== V9.2 PROCESS 2: FRESH PROCESS RELOAD FROM VAM1 ===
+[run31b] cfg d=5376 layers=60 ff=21504 heads=32/16 global_kv=4 hd=256/512 window=1024 softcap=Some(30.0) kv_quant=GlyphLod kv_lod=(4, 32, 192) keep_vis=false cold_mlps=0
+[run31b] weight_source=T16C native_ffi=/home/astronautshe/gemma4_verify/experiments/run270_rust/libneon_stream_accelerator.so mats=410 norms=585 body_bytes=6069439328 streamed_cold_bytes=0 vision_bytes=237253152 vision_deferred=true norm_bytes=5848496 embed_bytes=539492352 hybrid_qat=[] (0 B) kv_quant=GlyphLod
+[run31b] pre-router text-only vision evicted 233631744 B (vm=(Some(6552716), Some(6552640)))
+[run31b] loaded C8DB /mnt/SHE-VAULT/gemma4_v9_2/gemma4_31b_v9_2_c8d.c8d: entries=3 norms=1 payload_bytes=9071552 cold_va=false native_tbi_hw=true
+[run31b] configured Row-Major AND+VCNT activation bits = 6
+[run31b] enabled LM-head CS pruning: sieve_frac=0.050 norms_bytes=688128
+[run31b] loaded in 10.92s pinned_layers=60/60 pinned_bytes=6075287824 embed_bytes=539492352 vm=(Some(6863920), Some(6802180))
+[run31b] VA Mirror Cascade active: va_reserved_gib=32.00 l29=true max_hamming=4 max_streak=8 min_support=1
+[run31b] VA Mirror loaded sparse checkpoint /tmp/v92_living_brain.vam: pages=39 writes=14 faulted_kb=156
+SERVER31B_READY
+=== BATCH_PROMPT 1/stdin prompt="What is the capital of France?" ===
+[run31b] prompt 20 tokens ids=[2, 105, 2364, 107, 3689, 563, 506, 5279, 529, 7001, 236881, 106, 107, 105, 4368, 107, 100, 45518, 107, 101]
+[run31b] layer 00/60 done in 0.55s (pinned=true)
+[run31b] layer 05/60 done in 0.57s (pinned=true)
+[run31b] layer 14/60 done in 0.51s (pinned=true)
+[run31b] layer 29/60 done in 0.55s (pinned=true)
+[run31b] layer 44/60 done in 0.50s (pinned=true)
+[run31b] layer 59/60 done in 0.54s (pinned=true)
+[run31b] prefill done in 27.83s ssd_read_mb=0.0 vm=(Some(6863920), Some(6802956))
+PREFILL_TOP5 [1509:"It"(27.752), 22515:"Based"(24.181), 83033:"Assuming"(23.178), 236777:"I"(22.703), 818:"The"(22.517)]
+[STEP 0] id=1509 text="It"
+[run31b] va_mirror step 0 HIT dist=0 support=1 streak=1 in 0.377s
+[STEP 1] id=140 text="    "
+[run31b] va_mirror step 1 HIT dist=0 support=1 streak=2 in 0.374s
+[STEP 2] id=236751 text="s"
+[run31b] va_mirror step 2 HIT dist=3 support=1 streak=3 in 0.386s
+[STEP 3] id=496 text=" a"
+[run31b] va_mirror step 3 HIT dist=2 support=1 streak=4 in 0.374s
+[STEP 4] id=503 text=" s"
+[run31b] va_mirror step 4 HIT dist=2 support=1 streak=5 in 0.376s
+[STEP 5] id=496 text=" a"
+[run31b] va_mirror step 5 HIT dist=1 support=1 streak=6 in 0.395s
+[STEP 6] id=503 text=" s"
+[run31b] va_mirror step 6 HIT dist=2 support=1 streak=7 in 0.384s
+[STEP 7] id=496 text=" a"
+[run31b] va_mirror_l29 step 7 MISS (flush k_mid=8 k_top=8) in 9.67s vm=(Some(6863920), Some(6802956))
+[STEP 8] id=494 text=" t"
+[run31b] va_mirror step 8 HIT dist=4 support=1 streak=1 in 0.432s
+[STEP 9] id=494 text=" t"
+[run31b] va_mirror step 9 HIT dist=4 support=1 streak=2 in 0.381s
+[STEP 10] id=494 text=" t"
+[run31b] va_mirror step 10 HIT dist=4 support=1 streak=3 in 0.394s
+[STEP 11] id=494 text=" t"
+[run31b] va_mirror step 11 HIT dist=3 support=1 streak=4 in 0.378s
+[STEP 12] id=494 text=" t"
+[run31b] va_mirror step 12 HIT dist=3 support=1 streak=5 in 0.390s
+[STEP 13] id=494 text=" t"
+[run31b] va_mirror step 13 HIT dist=3 support=1 streak=6 in 0.381s
+[STEP 14] id=494 text=" t"
+[run31b] va_mirror_l29 step 14 HIT dist=0 support=1 streak=7 in 3.903s
+[STEP 15] id=503 text=" s"
+VAMIRROR31B hits=13 l29_hits=1 misses=1 l29_misses=1 hit_rate=0.933 faulted_kb=156 writes=16 max_hamming=4 max_streak=8
+GEN31B ids=[1509, 140, 236751, 496, 503, 496, 503, 496, 494, 494, 494, 494, 494, 494, 494, 503]
+GEN31B text="It    s a s a s a t t t t t t t s"
+KV31B mode=GlyphLod raw_bytes=56770560 naive_bf16_bytes=28385280 compressed_bytes=54965760 glyph_tokens=0 mid_tokens=75 exact_tokens=1815 shrink=1.03x shrink_vs_bf16=0.52x
+MEM31B pinned_bytes=6075287824 embed_bytes=539492352 ssd_read_bytes=0 cs_skipped_blocks=0 lmhead_cs_skipped_blocks=602110 prefill_s=27.83 decode_s=18.60 vm_hwm_kb=Some(6863920) vm_rss_kb=Some(6802956)
+VAMIRROR31B_SAVED path=/tmp/v92_living_brain.vam pages=39 bytes=160096 writes=16
+SERVER31B_DONE prompt_idx=0
+=== BATCH_PROMPT 2/stdin prompt="What is 2 + 2?" ===
+[run31b] prompt 21 tokens ids=[2, 105, 2364, 107, 3689, 563, 236743, 236778, 900, 236743, 236778, 236881, 106, 107, 105, 4368, 107, 100, 45518, 107, 101]
+[run31b] layer 00/60 done in 0.58s (pinned=true)
+[run31b] layer 05/60 done in 0.61s (pinned=true)
+[run31b] layer 14/60 done in 0.55s (pinned=true)
+[run31b] layer 29/60 done in 0.61s (pinned=true)
+[run31b] layer 44/60 done in 0.52s (pinned=true)
+[run31b] layer 59/60 done in 0.58s (pinned=true)
+[run31b] prefill done in 29.51s ssd_read_mb=0.0 vm=(Some(6863920), Some(6802956))
+PREFILL_TOP5 [1018:"**"(19.766), 11634:"Two"(14.228), 1437:"the"(14.215), 48:"<|tool_call>"(13.900), 236774:"T"(13.497)]
+[STEP 0] id=1018 text="**"
+[run31b] va_mirror step 0 HIT dist=0 support=1 streak=1 in 0.379s
+[STEP 1] id=236812 text="4"
+[run31b] va_mirror step 1 HIT dist=0 support=1 streak=2 in 0.392s
+[STEP 2] id=1018 text="**"
+[run31b] va_mirror step 2 HIT dist=4 support=1 streak=3 in 0.402s
+[STEP 3] id=236812 text="4"
+[run31b] va_mirror step 3 HIT dist=0 support=1 streak=4 in 0.379s
+[STEP 4] id=106 text="<turn|>"
+VAMIRROR31B hits=4 l29_hits=0 misses=0 l29_misses=0 hit_rate=1.000 faulted_kb=156 writes=16 max_hamming=4 max_streak=8
+GEN31B ids=[1018, 236812, 1018, 236812, 106]
+GEN31B text="**4**4<turn|>"
+KV31B mode=GlyphLod raw_bytes=38830080 naive_bf16_bytes=19415040 compressed_bytes=38830080 glyph_tokens=0 mid_tokens=0 exact_tokens=1292 shrink=1.00x shrink_vs_bf16=0.50x
+MEM31B pinned_bytes=6075287824 embed_bytes=539492352 ssd_read_bytes=0 cs_skipped_blocks=0 lmhead_cs_skipped_blocks=300979 prefill_s=29.51 decode_s=1.55 vm_hwm_kb=Some(6863920) vm_rss_kb=Some(6802956)
+VAMIRROR31B_SAVED path=/tmp/v92_living_brain.vam pages=39 bytes=160096 writes=16
+SERVER31B_DONE prompt_idx=1

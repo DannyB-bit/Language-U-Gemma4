@@ -4942,7 +4942,11 @@ fn run() -> Result<(), String> {
     let cca_depth_probe_out = get("--cca-depth-probe");
     let cca_probe_layers_arg = get("--cca-probe-layers");
     let va_mirror_exp_out = get("--va-mirror-exp");
-    let va_mirror_cascade = args.iter().any(|a| a == "--va-mirror-cascade");
+    let va_mirror_l29 = args.iter().any(|a| a == "--va-mirror-l29");
+    let va_mirror_checkpoint = get("--va-mirror-checkpoint");
+    let va_mirror_cascade = args.iter().any(|a| a == "--va-mirror-cascade")
+        || va_mirror_l29
+        || va_mirror_checkpoint.is_some();
     let va_mirror_max_hamming: u32 = match get("--va-mirror-max-hamming") {
         Some(s) => {
             let v: u32 = s.parse().map_err(|_| format!("invalid --va-mirror-max-hamming '{s}'"))?;
@@ -6356,11 +6360,25 @@ fn run() -> Result<(), String> {
 
     let mut va_mirror_state: Option<(MirrorProjector, VaMirrorArena)> = if va_mirror_cascade {
         let proj = MirrorProjector::new(rt.cfg.d);
-        let arena = VaMirrorArena::reserve_default()?;
+        let mut arena = VaMirrorArena::reserve_default()?;
         eprintln!(
-            "[run31b] VA Mirror Cascade active: va_reserved_gib={:.2} max_hamming={va_mirror_max_hamming} max_streak={va_mirror_max_streak} min_support={va_mirror_min_support}",
+            "[run31b] VA Mirror Cascade active: va_reserved_gib={:.2} l29={va_mirror_l29} max_hamming={va_mirror_max_hamming} max_streak={va_mirror_max_streak} min_support={va_mirror_min_support}",
             arena.va_reserved_gib()
         );
+        if let Some(ref ckpt_path) = va_mirror_checkpoint {
+            let p = Path::new(ckpt_path);
+            if p.exists() {
+                let (loaded_pages, loaded_writes) = arena.load_sparse_checkpoint(p)?;
+                eprintln!(
+                    "[run31b] VA Mirror loaded sparse checkpoint {ckpt_path}: pages={loaded_pages} writes={loaded_writes} faulted_kb={}",
+                    arena.faulted_ram_kb()
+                );
+            } else {
+                eprintln!(
+                    "[run31b] VA Mirror checkpoint {ckpt_path} does not exist yet; starting fresh arena"
+                );
+            }
+        }
         Some((proj, arena))
     } else {
         None
@@ -7605,7 +7623,7 @@ fn run() -> Result<(), String> {
             let tot_m = va_spec_hits + va_spec_misses;
             let hit_rate = if tot_m > 0 { va_spec_hits as f64 / tot_m as f64 } else { 0.0 };
             println!(
-                "VAMIRROR31B hits={va_spec_hits} misses={va_spec_misses} hit_rate={hit_rate:.3} faulted_kb={} writes={} max_hamming={va_mirror_max_hamming} max_streak={va_mirror_max_streak}",
+                "VAMIRROR31B hits={va_spec_hits} l29_hits=0 misses={va_spec_misses} l29_misses=0 hit_rate={hit_rate:.3} faulted_kb={} writes={} max_hamming={va_mirror_max_hamming} max_streak={va_mirror_max_streak}",
                 arena.faulted_ram_kb(),
                 arena.total_writes,
             );
@@ -7613,14 +7631,19 @@ fn run() -> Result<(), String> {
     } else if let Some((ref proj, ref mut arena)) = va_mirror_state {
         let d_h = rt.cfg.d;
         let n_layers_tot = rt.cfg.n_layers;
+        let use_l29 = va_mirror_l29 && n_layers_tot > 30;
         let mut logits = prefill_logits;
         let mut cur_tok = argmax_f32(&logits);
         let mut pending_l8_states: Vec<f32> = Vec::new();
+        let mut pending_l30_states: Vec<f32> = Vec::new();
         let mut pending_l8_codes: Vec<VaMirrorCode> = Vec::new();
         let mut upper_pos = ids.len();
+        let mut mid_pos = ids.len();
         let mut pos_l = ids.len();
         let mut mirror_hits = 0usize;
         let mut mirror_misses = 0usize;
+        let mut l29_hits = 0usize;
+        let mut l29_misses = 0usize;
         for step in 0..cur_max_tokens {
             generated.push(cur_tok);
             let tok_txt = tk.decode(&[cur_tok]);
@@ -7638,7 +7661,7 @@ fn run() -> Result<(), String> {
 
             let hit_opt = arena
                 .query(1, c8, va_mirror_max_hamming)
-                .filter(|h| h.support >= va_mirror_min_support && pending_l8_codes.len() < va_mirror_max_streak);
+                .filter(|h| h.support >= va_mirror_min_support && (pos_l - upper_pos) < va_mirror_max_streak);
             if let Some(hit) = hit_opt {
                 mirror_hits += 1;
                 cur_tok = hit.out_tok;
@@ -7646,9 +7669,93 @@ fn run() -> Result<(), String> {
                     "[run31b] va_mirror step {step} HIT dist={} support={} streak={} in {:.3}s",
                     hit.hamming_dist,
                     hit.support,
-                    pending_l8_codes.len(),
+                    pos_l - upper_pos,
                     td.elapsed().as_secs_f64()
                 );
+            } else if use_l29 {
+                let k_mid = pos_l - mid_pos;
+                assert_eq!(pending_l8_states.len(), k_mid * d_h);
+                let h8_buf = std::mem::take(&mut pending_l8_states);
+                let h30_batch = rt.forward_batch_with_embeds_layers_raw(
+                    h8_buf,
+                    k_mid,
+                    mid_pos,
+                    false,
+                    None,
+                    None,
+                    8,
+                    30,
+                )?;
+                mid_pos += k_mid;
+                let last_h30 = &h30_batch[(k_mid - 1) * d_h..k_mid * d_h];
+                let c29 = proj.encode_state(last_h30)?;
+                pending_l30_states.extend_from_slice(&h30_batch);
+
+                let hit29_opt = arena
+                    .query(2, c29, va_mirror_max_hamming)
+                    .filter(|h| h.support >= va_mirror_min_support && (mid_pos - upper_pos) < va_mirror_max_streak);
+                if let Some(hit29) = hit29_opt {
+                    l29_hits += 1;
+                    cur_tok = hit29.out_tok;
+                    pending_l8_codes.clear();
+                    eprintln!(
+                        "[run31b] va_mirror_l29 step {step} HIT dist={} support={} streak={} in {:.3}s",
+                        hit29.hamming_dist,
+                        hit29.support,
+                        mid_pos - upper_pos,
+                        td.elapsed().as_secs_f64()
+                    );
+                } else {
+                    l29_misses += 1;
+                    mirror_misses += 1;
+                    let k_top = mid_pos - upper_pos;
+                    assert_eq!(pending_l30_states.len(), k_top * d_h);
+                    let pend_top = std::mem::take(&mut pending_l30_states);
+                    let h_top = rt.forward_batch_with_embeds_layers_raw(
+                        pend_top,
+                        k_top,
+                        upper_pos,
+                        false,
+                        None,
+                        None,
+                        30,
+                        n_layers_tot,
+                    )?;
+                    upper_pos += k_top;
+                    let last_h_top = &h_top[(k_top - 1) * d_h..k_top * d_h];
+                    let h_norm = rt.finalize_hidden_states(last_h_top, 1, n_layers_tot, false)?;
+                    logits = rt.compute_logits(&h_norm)?;
+                    if let Some(ref mut gate) = tri_gate {
+                        let _ = evaluate_tri_modal_step(
+                            step + 1,
+                            &h_norm,
+                            &mut logits,
+                            true,
+                            lmhead_cs_sieve,
+                            cs_skip_thresh,
+                            c8d_cold_va,
+                            &mut rt,
+                            gate,
+                            tri_modal_gate,
+                        )?;
+                    }
+                    apply_degeneracy_guard(&mut logits, &ids, &generated);
+                    cur_tok = argmax_f32(&logits);
+                    if let Ok(oe) = rt.embed_token_ro(cur_tok) {
+                        if let Ok(oc) = proj.encode_state(&oe) {
+                            if let Some(&last_c8) = pending_l8_codes.last() {
+                                arena.insert(1, last_c8, cur_tok, oc.sig24);
+                            }
+                            arena.insert(2, c29, cur_tok, oc.sig24);
+                        }
+                    }
+                    pending_l8_codes.clear();
+                    eprintln!(
+                        "[run31b] va_mirror_l29 step {step} MISS (flush k_mid={k_mid} k_top={k_top}) in {:.2}s vm={:?}",
+                        td.elapsed().as_secs_f64(),
+                        proc_status_kb()
+                    );
+                }
             } else {
                 mirror_misses += 1;
                 let k_pend = pending_l8_codes.len();
@@ -7664,6 +7771,7 @@ fn run() -> Result<(), String> {
                     n_layers_tot,
                 )?;
                 upper_pos += k_pend;
+                mid_pos = upper_pos;
                 let last_h_top = &h_top[(k_pend - 1) * d_h..k_pend * d_h];
                 let h_norm = rt.finalize_hidden_states(last_h_top, 1, n_layers_tot, false)?;
                 logits = rt.compute_logits(&h_norm)?;
@@ -7698,10 +7806,11 @@ fn run() -> Result<(), String> {
                 );
             }
         }
-        let tot_m = mirror_hits + mirror_misses;
-        let hit_rate = if tot_m > 0 { mirror_hits as f64 / tot_m as f64 } else { 0.0 };
+        let tot_hits = mirror_hits + l29_hits;
+        let tot_m = tot_hits + mirror_misses;
+        let hit_rate = if tot_m > 0 { tot_hits as f64 / tot_m as f64 } else { 0.0 };
         println!(
-            "VAMIRROR31B hits={mirror_hits} misses={mirror_misses} hit_rate={hit_rate:.3} faulted_kb={} writes={} max_hamming={va_mirror_max_hamming} max_streak={va_mirror_max_streak}",
+            "VAMIRROR31B hits={mirror_hits} l29_hits={l29_hits} misses={mirror_misses} l29_misses={l29_misses} hit_rate={hit_rate:.3} faulted_kb={} writes={} max_hamming={va_mirror_max_hamming} max_streak={va_mirror_max_streak}",
             arena.faulted_ram_kb(),
             arena.total_writes,
         );
@@ -7796,6 +7905,13 @@ fn run() -> Result<(), String> {
         }
     }
     print_runtime_telemetry(&rt, pinned_bytes, embed_bytes, prefill_s, decode_s);
+    if let (Some(ref ckpt_path), Some((_, ref arena))) = (&va_mirror_checkpoint, &va_mirror_state) {
+        let (pages, bytes) = arena.save_sparse_checkpoint(Path::new(ckpt_path))?;
+        println!(
+            "VAMIRROR31B_SAVED path={ckpt_path} pages={pages} bytes={bytes} writes={}",
+            arena.total_writes
+        );
+    }
     if server_stdin {
         println!("SERVER31B_DONE prompt_idx={prompt_idx}");
         let _ = std::io::stdout().flush();

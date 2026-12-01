@@ -19,11 +19,22 @@ use std::collections::HashSet;
 #[cfg(unix)]
 use std::ffi::c_void;
 
-pub const MIRROR_DEPTHS: [usize; 4] = [0, 8, 20, 32];
+pub const MIRROR_DEPTHS: [usize; 4] = [0, 8, 29, 32];
 const BUCKET_SLOTS: usize = 8;
 const BUCKET_BYTES: usize = BUCKET_SLOTS * std::mem::size_of::<VaMirrorSlot>(); // 128 B (2 cache lines)
 const NUM_LSH_LANES: usize = 4; // 4 x 16-bit bands => 100% Pigeonhole recall for Hamming <= 3!
 const VALID_FLAG_BIT: u64 = 1u64 << 47;
+const VAM_CKPT_MAGIC: &[u8; 8] = b"VAM1\0\0\0\0";
+const FNV1A64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+#[inline]
+fn fnv1a64_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -513,6 +524,217 @@ impl VaMirrorArena {
         }
         best
     }
+
+    /// Persist ONLY the touched 4 KiB pages into an atomic sparse `VAM1` checkpoint with an FNV-1a footer.
+    pub fn save_sparse_checkpoint(&self, path: &std::path::Path) -> Result<(usize, u64), String> {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create checkpoint parent {}: {e}", parent.display()))?;
+            }
+        }
+        let mut pages: Vec<usize> = self.touched_pages_4k.iter().copied().collect();
+        pages.sort_unstable();
+        let num_pages = pages.len();
+        let tmp_path = std::path::PathBuf::from(format!("{}.tmp", path.display()));
+        {
+            let file = std::fs::File::create(&tmp_path)
+                .map_err(|e| format!("create checkpoint {}: {e}", tmp_path.display()))?;
+            let mut w = std::io::BufWriter::new(file);
+            let mut header = [0u8; 32];
+            header[0..8].copy_from_slice(VAM_CKPT_MAGIC);
+            header[8..16].copy_from_slice(&(self.arena_bytes as u64).to_le_bytes());
+            header[16..24].copy_from_slice(&(num_pages as u64).to_le_bytes());
+            header[24..32].copy_from_slice(&(self.total_writes as u64).to_le_bytes());
+            w.write_all(&header)
+                .map_err(|e| format!("write VAM1 header {}: {e}", tmp_path.display()))?;
+            let mut h = fnv1a64_update(FNV1A64_OFFSET, &header);
+
+            let mut page_buf = [0u8; 4096];
+            for &page_idx in &pages {
+                let end = page_idx
+                    .checked_add(1)
+                    .and_then(|p| p.checked_mul(4096))
+                    .ok_or_else(|| format!("VAM1 save page_idx overflow: {page_idx}"))?;
+                if end > self.arena_bytes {
+                    return Err(format!(
+                        "VAM1 save page_idx {page_idx} out of bounds for arena_bytes={}",
+                        self.arena_bytes
+                    ));
+                }
+                let idx_bytes = (page_idx as u64).to_le_bytes();
+                #[cfg(unix)]
+                {
+                    if !self.hardware_mmap || self.base_ptr.is_null() {
+                        return Err("VAM1 save called on unmapped Unix VaMirrorArena".into());
+                    }
+                    unsafe {
+                        let src = (self.base_ptr as *const u8).add(page_idx * 4096);
+                        std::ptr::copy_nonoverlapping(src, page_buf.as_mut_ptr(), 4096);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    page_buf.fill(0);
+                    let buckets_per_page = 4096 / BUCKET_BYTES;
+                    for b in 0..buckets_per_page {
+                        let off = page_idx * 4096 + b * BUCKET_BYTES;
+                        if let Some(slots) = self.emu_buckets.get(&off) {
+                            for (si, sl) in slots.iter().enumerate() {
+                                let dst = b * BUCKET_BYTES + si * 16;
+                                page_buf[dst..dst + 8].copy_from_slice(&sl.word0.to_le_bytes());
+                                page_buf[dst + 8..dst + 16].copy_from_slice(&sl.key64.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                w.write_all(&idx_bytes)
+                    .map_err(|e| format!("write VAM1 page index {}: {e}", tmp_path.display()))?;
+                w.write_all(&page_buf)
+                    .map_err(|e| format!("write VAM1 page body {}: {e}", tmp_path.display()))?;
+                h = fnv1a64_update(h, &idx_bytes);
+                h = fnv1a64_update(h, &page_buf);
+            }
+            w.write_all(&h.to_le_bytes())
+                .map_err(|e| format!("write VAM1 footer {}: {e}", tmp_path.display()))?;
+            w.flush()
+                .map_err(|e| format!("flush VAM1 {}: {e}", tmp_path.display()))?;
+        }
+        std::fs::rename(&tmp_path, path).map_err(|e| {
+            format!(
+                "rename VAM1 {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+        let total_bytes = (32 + num_pages * (8 + 4096) + 8) as u64;
+        Ok((num_pages, total_bytes))
+    }
+
+    /// Reload touched 4 KiB pages from a sparse `VAM1` checkpoint, failing closed on any corruption.
+    pub fn load_sparse_checkpoint(&mut self, path: &std::path::Path) -> Result<(usize, usize), String> {
+        let data = std::fs::read(path)
+            .map_err(|e| format!("read VAM1 checkpoint {}: {e}", path.display()))?;
+        if data.len() < 40 {
+            return Err(format!(
+                "VAM1 checkpoint {} truncated ({} B < 40 B)",
+                path.display(),
+                data.len()
+            ));
+        }
+        if &data[0..8] != VAM_CKPT_MAGIC {
+            return Err(format!(
+                "VAM1 checkpoint {} bad magic {:?}",
+                path.display(),
+                &data[0..8]
+            ));
+        }
+        let payload_len = data.len() - 8;
+        let expected_hash = u64::from_le_bytes(
+            data[payload_len..data.len()]
+                .try_into()
+                .map_err(|_| "VAM1 footer slice mismatch".to_string())?,
+        );
+        let actual_hash = fnv1a64_update(FNV1A64_OFFSET, &data[0..payload_len]);
+        if actual_hash != expected_hash {
+            return Err(format!(
+                "VAM1 checkpoint {} checksum mismatch (expected=0x{expected_hash:016x} actual=0x{actual_hash:016x})",
+                path.display()
+            ));
+        }
+
+        let saved_arena_bytes = u64::from_le_bytes(
+            data[8..16].try_into().map_err(|_| "VAM1 header arena_bytes slice".to_string())?,
+        ) as usize;
+        let num_pages = u64::from_le_bytes(
+            data[16..24].try_into().map_err(|_| "VAM1 header num_pages slice".to_string())?,
+        ) as usize;
+        let saved_writes = u64::from_le_bytes(
+            data[24..32].try_into().map_err(|_| "VAM1 header total_writes slice".to_string())?,
+        ) as usize;
+        if saved_arena_bytes != self.arena_bytes {
+            return Err(format!(
+                "VAM1 checkpoint {} arena_bytes={saved_arena_bytes} mismatch current={}",
+                path.display(),
+                self.arena_bytes
+            ));
+        }
+        let expected_len = 32usize
+            .checked_add(
+                num_pages
+                    .checked_mul(8 + 4096)
+                    .ok_or_else(|| "VAM1 num_pages size overflow".to_string())?,
+            )
+            .and_then(|v| v.checked_add(8))
+            .ok_or_else(|| "VAM1 total size overflow".to_string())?;
+        if data.len() != expected_len {
+            return Err(format!(
+                "VAM1 checkpoint {} size={} != expected={expected_len}",
+                path.display(),
+                data.len()
+            ));
+        }
+
+        let rec_stride = 8 + 4096;
+        for i in 0..num_pages {
+            let rec = &data[32 + i * rec_stride..32 + (i + 1) * rec_stride];
+            let page_idx = u64::from_le_bytes(
+                rec[0..8].try_into().map_err(|_| "VAM1 page_idx slice".to_string())?,
+            ) as usize;
+            let end = page_idx
+                .checked_add(1)
+                .and_then(|p| p.checked_mul(4096))
+                .ok_or_else(|| format!("VAM1 load page_idx overflow: {page_idx}"))?;
+            if end > self.arena_bytes {
+                return Err(format!(
+                    "VAM1 load page_idx {page_idx} out of bounds for arena_bytes={}",
+                    self.arena_bytes
+                ));
+            }
+            let page = &rec[8..8 + 4096];
+            #[cfg(unix)]
+            {
+                if !self.hardware_mmap || self.base_ptr.is_null() {
+                    return Err("VAM1 load called on unmapped Unix VaMirrorArena".into());
+                }
+                unsafe {
+                    let dst = (self.base_ptr as *mut u8).add(page_idx * 4096);
+                    std::ptr::copy_nonoverlapping(page.as_ptr(), dst, 4096);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let buckets_per_page = 4096 / BUCKET_BYTES;
+                for b in 0..buckets_per_page {
+                    let off = page_idx * 4096 + b * BUCKET_BYTES;
+                    let mut slots = [VaMirrorSlot::default(); BUCKET_SLOTS];
+                    let mut non_empty = false;
+                    for si in 0..BUCKET_SLOTS {
+                        let src = b * BUCKET_BYTES + si * 16;
+                        let w0 = u64::from_le_bytes(
+                            page[src..src + 8].try_into().map_err(|_| "VAM1 slot w0".to_string())?,
+                        );
+                        let k64 = u64::from_le_bytes(
+                            page[src + 8..src + 16].try_into().map_err(|_| "VAM1 slot k64".to_string())?,
+                        );
+                        if w0 != 0 || k64 != 0 {
+                            non_empty = true;
+                        }
+                        slots[si] = VaMirrorSlot { word0: w0, key64: k64 };
+                    }
+                    if non_empty {
+                        self.emu_buckets.insert(off, slots);
+                    } else {
+                        self.emu_buckets.remove(&off);
+                    }
+                }
+            }
+            self.touched_pages_4k.insert(page_idx);
+        }
+        self.total_writes = self.total_writes.max(saved_writes);
+        Ok((num_pages, self.total_writes))
+    }
 }
 
 impl Drop for VaMirrorArena {
@@ -589,5 +811,80 @@ mod tests {
             let hit = arena.query(1, mcode, 0).expect("clustered neighbor hit");
             assert_eq!(hit.out_tok, 1000 + (fine as u32));
         }
+    }
+
+    #[test]
+    fn va_mirror_sparse_checkpoint_persists_and_reloads_exact_and_noisy_hits() {
+        let mut arena = VaMirrorArena::reserve_default().expect("reserve VA arena");
+        let code_l8 = VaMirrorCode {
+            code64: 0x1234_5678_9ABC_DEF0,
+            sig24: 0x0A_BCDE,
+            cuneiform_u8: 3,
+        };
+        let code_l29 = VaMirrorCode {
+            code64: 0xFED0_CBA9_8765_4321,
+            sig24: 0x05_4321,
+            cuneiform_u8: 1,
+        };
+        arena.insert(1, code_l8, 777, code_l8.sig24);
+        arena.insert(2, code_l29, 888, code_l29.sig24);
+        let orig_pages = arena.faulted_pages_4k();
+        assert!(orig_pages > 0 && orig_pages <= 8);
+
+        let ckpt_path = std::env::temp_dir().join(format!(
+            "va_mirror_persist_test_{}_{}.vam",
+            std::process::id(),
+            orig_pages
+        ));
+        let (saved_pages, saved_bytes) = arena.save_sparse_checkpoint(&ckpt_path).expect("save VAM1");
+        assert_eq!(saved_pages, orig_pages);
+        assert_eq!(saved_bytes, (32 + saved_pages * (8 + 4096) + 8) as u64);
+
+        let mut arena2 = VaMirrorArena::reserve_default().expect("reserve fresh VA arena");
+        assert_eq!(arena2.faulted_pages_4k(), 0);
+        let (loaded_pages, loaded_writes) = arena2.load_sparse_checkpoint(&ckpt_path).expect("load VAM1");
+        assert_eq!(loaded_pages, orig_pages);
+        assert_eq!(loaded_writes, 2);
+        assert_eq!(arena2.faulted_pages_4k(), orig_pages);
+
+        let hit_l8 = arena2.query(1, code_l8, 0).expect("reloaded exact L8 hit");
+        assert_eq!(hit_l8.out_tok, 777);
+        let hit_l29 = arena2.query(2, code_l29, 0).expect("reloaded exact L29 hit");
+        assert_eq!(hit_l29.out_tok, 888);
+
+        let mut noisy = code_l29;
+        noisy.code64 ^= (1u64 << 5) | (1u64 << 42);
+        let hit_noisy = arena2.query(2, noisy, 4).expect("reloaded 2-bit LSH hit");
+        assert_eq!(hit_noisy.out_tok, 888);
+        assert_eq!(hit_noisy.hamming_dist, 2);
+
+        let _ = std::fs::remove_file(&ckpt_path);
+    }
+
+    #[test]
+    fn va_mirror_sparse_checkpoint_rejects_corrupted_footer() {
+        let mut arena = VaMirrorArena::reserve_default().expect("reserve VA arena");
+        let code = VaMirrorCode {
+            code64: 0x0F0F_F0F0_1122_3344,
+            sig24: 0x11_2233,
+            cuneiform_u8: 2,
+        };
+        arena.insert(2, code, 4242, code.sig24);
+        let ckpt_path = std::env::temp_dir().join(format!(
+            "va_mirror_corrupt_test_{}.vam",
+            std::process::id()
+        ));
+        arena.save_sparse_checkpoint(&ckpt_path).expect("save VAM1");
+
+        let mut bytes = std::fs::read(&ckpt_path).expect("read VAM1");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        std::fs::write(&ckpt_path, &bytes).expect("write corrupted VAM1");
+
+        let mut arena2 = VaMirrorArena::reserve_default().expect("reserve VA arena2");
+        let err = arena2.load_sparse_checkpoint(&ckpt_path).unwrap_err();
+        assert!(err.contains("checksum mismatch"), "unexpected err: {err}");
+
+        let _ = std::fs::remove_file(&ckpt_path);
     }
 }
