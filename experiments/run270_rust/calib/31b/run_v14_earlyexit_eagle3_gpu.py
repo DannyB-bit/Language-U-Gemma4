@@ -384,6 +384,30 @@ def _load_w4a16_model(model_id: str, compute_dtype: torch.dtype, device: torch.d
                 obj = getattr(obj, part)
             obj.register_buffer(parts[-1], data)
 
+    if any(isinstance(b, torch.Tensor) and b.is_meta for b in model.buffers()):
+        import copy
+        lm_inner = model.model.language_model if hasattr(model, "model") and hasattr(model.model, "language_model") else model
+        tc_src = getattr(cfg, "text_config", cfg)
+        tc_tiny = copy.deepcopy(tc_src)
+        n_tiny_layers = min(6, int(getattr(tc_tiny, "num_hidden_layers", 6)))
+        tc_tiny.vocab_size = 8
+        tc_tiny.num_hidden_layers = n_tiny_layers
+        tc_tiny.intermediate_size = 16
+        if hasattr(tc_tiny, "layer_types") and isinstance(tc_tiny.layer_types, list):
+            tc_tiny.layer_types = tc_tiny.layer_types[:n_tiny_layers]
+        tiny_lm = type(lm_inner)(tc_tiny)
+        tiny_bufs = dict(tiny_lm.named_buffers())
+        for b_name, b_val in list(lm_inner.named_buffers()):
+            if isinstance(b_val, torch.Tensor) and b_val.is_meta and b_name in tiny_bufs:
+                parts = b_name.split(".")
+                obj_t: Any = lm_inner
+                for part in parts[:-1]:
+                    obj_t = getattr(obj_t, part)
+                ref_src = tiny_bufs[b_name]
+                tgt_dtype = b_val.dtype if ref_src.is_floating_point() else ref_src.dtype
+                obj_t.register_buffer(parts[-1], ref_src.to(device=device, dtype=tgt_dtype), persistent=False)
+        del tiny_lm
+
     model.tie_weights()
     leftover_meta = [
         name for name, t in list(model.named_parameters()) + list(model.named_buffers())
