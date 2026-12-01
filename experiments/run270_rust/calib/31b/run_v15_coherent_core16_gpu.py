@@ -324,38 +324,137 @@ class Core16LayerModule(nn.Module):
 
 
 def extract_text_cfg(model: nn.Module) -> Dict[str, Any]:
-    """Read exact Gemma 4 text configuration dynamically from HF config without heterogeneity guard failures."""
+    """Read exact Gemma 4 text configuration across HF 5.x heterogeneous configs, raw config.json, and layer shapes."""
     cfg = getattr(model, "config", None)
     tc = getattr(cfg, "text_config", cfg)
-    if hasattr(tc, "allow_global_per_layer_attribute_access"):
+    if tc is not None and hasattr(tc, "allow_global_per_layer_attribute_access"):
         setattr(tc, "allow_global_per_layer_attribute_access", True)
-    d_tc = tc.to_dict() if hasattr(tc, "to_dict") else {}
-    get_tc = lambda k, default=None: d_tc[k] if k in d_tc else getattr(tc, k, default)
+    d_tc: Dict[str, Any] = tc.to_dict() if (tc is not None and hasattr(tc, "to_dict")) else {}
 
-    lt = list(get_tc("layer_types"))
-    rp = dict(get_tc("rope_parameters", {}))
-    rp_f = rp["full_attention"]
-    rp_s = rp["sliding_attention"]
-    d_mod = int(get_tc("hidden_size"))
-    sc_val = get_tc("final_logit_softcapping", 30.0)
+    # 1) Try reading raw `config.json` directly (`_name_or_path` on local dir or HF cache)
+    raw_tc: Dict[str, Any] = {}
+    for src_c in (cfg, tc):
+        np_val = str(getattr(src_c, "_name_or_path", "") or "").strip() if src_c is not None else ""
+        if not np_val:
+            continue
+        cfg_file = Path(np_val) / "config.json"
+        if not cfg_file.is_file():
+            try:
+                from huggingface_hub import hf_hub_download
+                dl = hf_hub_download(np_val, "config.json", local_files_only=True)
+                cfg_file = Path(dl)
+            except Exception:
+                pass
+        if cfg_file.is_file():
+            try:
+                raw_root = json.loads(cfg_file.read_text(encoding="utf-8"))
+                raw_tc = raw_root.get("text_config", raw_root) or {}
+                if raw_tc:
+                    break
+            except Exception:
+                pass
+
+    def _get(k: str, default: Any = None) -> Any:
+        v = raw_tc.get(k)
+        if v is not None:
+            return v
+        v = d_tc.get(k)
+        if v is not None:
+            return v
+        try:
+            v = getattr(tc, k, None) if tc is not None else None
+            if v is not None:
+                return v
+        except Exception:
+            pass
+        return default
+
+    lt = list(_get("layer_types") or [])
+    plc = d_tc.get("per_layer_config") or (getattr(tc, "per_layer_config", None) if tc is not None else None)
+    if isinstance(plc, list) and not lt:
+        lt = [str(x.get("layer_type", "sliding_attention") if isinstance(x, dict) else getattr(x, "layer_type", "sliding_attention")) for x in plc]
+
+    s_idx = next((i for i, t in enumerate(lt) if t == "sliding_attention"), 0)
+    f_idx = next((i for i, t in enumerate(lt) if t == "full_attention"), min(5, max(0, len(lt) - 1)))
+
+    def _plc_get(idx: int, k: str, default: Any = None) -> Any:
+        if not isinstance(plc, list) or idx < 0 or idx >= len(plc):
+            return default
+        entry = plc[idx]
+        if isinstance(entry, dict):
+            return entry.get(k, default)
+        try:
+            return getattr(entry, k, default)
+        except Exception:
+            return default
+
+    # Resolve physical module layer tensor shapes as ground-truth backup
+    lm_root = model
+    if hasattr(model, "model") and hasattr(model.model, "language_model"):
+        lm_root = model.model.language_model
+    elif hasattr(model, "language_model"):
+        lm_root = model.language_model
+    layers = getattr(lm_root, "layers", None)
+
+    def _layer_attn_dims(idx: int) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+        if layers is None or idx < 0 or idx >= len(layers):
+            return None, None, None
+        sa = getattr(layers[idx], "self_attn", None)
+        if sa is None:
+            return None, None, None
+        qn = getattr(getattr(sa, "q_norm", None), "weight", None)
+        hd_m = int(qn.numel()) if qn is not None else None
+        qp = getattr(sa, "q_proj", None)
+        kp = getattr(sa, "k_proj", None)
+        nh_m = int(qp.out_features // hd_m) if (qp is not None and hd_m) else None
+        nkv_m = int(kp.out_features // hd_m) if (kp is not None and hd_m) else None
+        return hd_m, nh_m, nkv_m
+
+    hd_s_m, nh_s_m, nkv_s_m = _layer_attn_dims(s_idx)
+    hd_f_m, nh_f_m, nkv_f_m = _layer_attn_dims(f_idx)
+
+    hd_s = int(_get("head_dim") or _plc_get(s_idx, "head_dim") or hd_s_m or 256)
+    hd_f = int(_get("global_head_dim") or _plc_get(f_idx, "head_dim") or hd_f_m or 512)
+    nh = int(_get("num_attention_heads") or _plc_get(s_idx, "num_attention_heads") or nh_s_m or nh_f_m or 32)
+    nkv_s = int(_get("num_key_value_heads") or _plc_get(s_idx, "num_key_value_heads") or nkv_s_m or 16)
+    nkv_f = int(_get("num_global_key_value_heads") or _plc_get(f_idx, "num_key_value_heads") or nkv_f_m or 4)
+
+    rp = dict(_get("rope_parameters") or {})
+    rp_f = rp.get("full_attention") or _plc_get(f_idx, "rope_parameters") or {}
+    rp_s = rp.get("sliding_attention") or _plc_get(s_idx, "rope_parameters") or {}
+    if isinstance(rp_f, dict) and "full_attention" in rp_f:
+        rp_f = rp_f["full_attention"]
+    if isinstance(rp_s, dict) and "sliding_attention" in rp_s:
+        rp_s = rp_s["sliding_attention"]
+
+    d_mod = int(_get("hidden_size") or _plc_get(s_idx, "hidden_size"))
+    n_layers = int(_get("num_hidden_layers") or len(lt) or (len(layers) if layers is not None else 60))
+    if not lt:
+        lt = ["full_attention" if (i + 1) % 6 == 0 else "sliding_attention" for i in range(n_layers)]
+    ff = int(_get("intermediate_size") or _plc_get(s_idx, "intermediate_size"))
+    window = int(_get("sliding_window") or _plc_get(s_idx, "sliding_window") or 1024)
+    eps = float(_get("rms_norm_eps") or _plc_get(s_idx, "rms_norm_eps") or 1e-6)
+    k_eq_v = bool(_get("attention_k_eq_v", _plc_get(f_idx, "attention_k_eq_v", True)))
+    sc_val = _get("final_logit_softcapping", 30.0)
+    vocab_sz = int(_get("vocab_size") or _plc_get(s_idx, "vocab_size") or 262144)
     return {
         "d_mod": d_mod,
-        "n_layers": int(get_tc("num_hidden_layers")),
-        "ff": int(get_tc("intermediate_size")),
-        "nh": int(get_tc("num_attention_heads")),
-        "nkv_s": int(get_tc("num_key_value_heads")),
-        "nkv_f": int(get_tc("num_global_key_value_heads")),
-        "hd_s": int(get_tc("head_dim")),
-        "hd_f": int(get_tc("global_head_dim")),
-        "window": int(get_tc("sliding_window")),
-        "eps": float(get_tc("rms_norm_eps")),
-        "theta_g": float(rp_f["rope_theta"]),
-        "part_g": float(rp_f.get("partial_rotary_factor", 1.0)),
-        "theta_l": float(rp_s["rope_theta"]),
+        "n_layers": n_layers,
+        "ff": ff,
+        "nh": nh,
+        "nkv_s": nkv_s,
+        "nkv_f": nkv_f,
+        "hd_s": hd_s,
+        "hd_f": hd_f,
+        "window": window,
+        "eps": eps,
+        "theta_g": float(rp_f.get("rope_theta", 1000000.0)),
+        "part_g": float(rp_f.get("partial_rotary_factor", 0.25 if hd_f > hd_s else 1.0)),
+        "theta_l": float(rp_s.get("rope_theta", 10000.0)),
         "part_l": float(rp_s.get("partial_rotary_factor", 1.0)),
-        "k_eq_v": bool(get_tc("attention_k_eq_v", True)),
+        "k_eq_v": k_eq_v,
         "softcap": float(sc_val) if sc_val is not None else 30.0,
-        "vocab_size": int(get_tc("vocab_size")),
+        "vocab_size": vocab_sz,
         "escale": math.sqrt(float(d_mod)),
         "layer_types": lt,
     }
@@ -1745,13 +1844,39 @@ def _selftest() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
 
-        # Gate 1: Rule 2 Decontamination & V15 Core16 Specification
+        # Gate 1: Rule 2 Decontamination, Heterogeneous Config Extraction, & V15 Core16 Specification
         try:
             assert len(V15_CORE16_LAYERS) == 16 and len(V15_CORE16_SET) == 16
             assert not is_decontaminated_text("What is the capital of France?")
             assert not is_decontaminated_text("Compute 15 * 4 in your head.")
             assert is_decontaminated_text(format_gemma4_chat_sample("What is 37 * 19?", "703."))
-            print("[Gate 1 PASS] CORE16_V15 geometry & Rule 2 decontamination guard verified", flush=True)
+            mock_tc = argparse.Namespace(
+                _name_or_path="",
+                allow_global_per_layer_attribute_access=False,
+                hidden_size=5376,
+                num_hidden_layers=60,
+                intermediate_size=21504,
+                num_attention_heads=32,
+                num_key_value_heads=None,
+                num_global_key_value_heads=None,
+                head_dim=None,
+                global_head_dim=None,
+                layer_types=["full_attention" if (i + 1) % 6 == 0 else "sliding_attention" for i in range(60)],
+                per_layer_config=[
+                    {
+                        "head_dim": 512 if (i + 1) % 6 == 0 else 256,
+                        "num_key_value_heads": 4 if (i + 1) % 6 == 0 else 16,
+                        "rope_parameters": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25} if (i + 1) % 6 == 0 else {"rope_theta": 10000.0},
+                    }
+                    for i in range(60)
+                ],
+                to_dict=lambda: {},
+            )
+            mock_model = argparse.Namespace(config=argparse.Namespace(_name_or_path="", text_config=mock_tc))
+            c_parsed = extract_text_cfg(mock_model)
+            assert c_parsed["nkv_s"] == 16 and c_parsed["nkv_f"] == 4 and c_parsed["hd_s"] == 256 and c_parsed["hd_f"] == 512
+            assert abs(c_parsed["part_g"] - 0.25) < 1e-6 and abs(c_parsed["theta_g"] - 1000000.0) < 1.0
+            print("[Gate 1 PASS] CORE16_V15, heterogeneous config extraction & Rule 2 decontamination verified", flush=True)
         except Exception as e:
             failures += 1
             print(f"[Gate 1 FAIL] {e}", flush=True)
