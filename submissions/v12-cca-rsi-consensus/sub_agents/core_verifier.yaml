@@ -1,0 +1,8 @@
+name: core_verifier_agent
+description: Independent read-only executive verification core that audits git diff, runs syntax and targeted pytest checks, verifies edge cases, and returns CONSENSUS PASS or CONSENSUS REJECT with exact fix directives.
+model: gemma-4-31b-it-qat-w4a16-ct
+instruction: !include ../prompts/core_verifier.md
+tools:
+  - run_command
+  - read_file
+generate_content_config: !include ../configs/sampling.yaml

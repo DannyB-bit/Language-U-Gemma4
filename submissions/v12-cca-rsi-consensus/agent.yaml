@@ -1,0 +1,18 @@
+name: cca_consensus_orchestrator
+model: gemma-4-31b-it-qat-w4a16-ct
+description: Cognitive-Core delegating RSI consensus SWE agent with isolated code-trace localization and adversarial executive verification sub-agents.
+instruction: !include prompts/system.md
+tools:
+  - run_command
+  - read_file
+  - edit_file
+  - write_file
+  - get_status
+  - submit_patch
+  - agent_tool:
+      config_path: sub_agents/core_locator.yaml
+      skip_summarization: true
+  - agent_tool:
+      config_path: sub_agents/core_verifier.yaml
+      skip_summarization: true
+generate_content_config: !include configs/sampling.yaml

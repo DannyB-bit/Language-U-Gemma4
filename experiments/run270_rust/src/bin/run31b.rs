@@ -35,7 +35,7 @@ use run270_rust::tri_modal::{
     extract_6sense_pov_features, render_tri_modal_rescue_canvas, ConsensusConfig, ConsensusMode,
     TriModalConsensusGate,
 };
-use run270_rust::va_mirror::{MirrorProjector, VaMirrorArena, MIRROR_DEPTHS};
+use run270_rust::va_mirror::{MirrorProjector, VaMirrorArena, VaMirrorCode, MIRROR_DEPTHS};
 use run270_rust::vision::GEMMA4_IMAGE_TOKEN_ID;
 use run270_rust::zk_cluster::{
     pack_zk_lora_chirps, reassemble_zk_lora_message, serve_cluster_worker,
@@ -43,7 +43,7 @@ use run270_rust::zk_cluster::{
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(target_arch = "aarch64")]
@@ -883,6 +883,59 @@ fn parse_mod_thresh(s: &str) -> Result<f32, String> {
         return Err(format!("--mod-thresh must be finite in [0.0, 1.0), got {v}"));
     }
     Ok(v)
+}
+
+#[derive(Default, Debug, Clone, PartialEq)]
+struct ServerConfigOverrides {
+    mod_thresh: Option<f32>,
+    mlp_top_p: Option<f32>,
+    head_top_p: Option<f32>,
+    max_tokens: Option<usize>,
+    va_mirror_reset: bool,
+}
+
+fn parse_top_p_arg(s: &str, name: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|_| format!("invalid {name} '{s}'"))?;
+    if !v.is_finite() || v <= 0.0 || v > 1.0 {
+        return Err(format!("{name} must be finite in (0.0, 1.0], got {v}"));
+    }
+    Ok(v)
+}
+
+/// Parses an optional `CONFIG:key=val,key2=val2|<rest>` prefix from batch/server lines.
+fn parse_server_config_prefix(raw_line: &str) -> Result<(ServerConfigOverrides, &str), String> {
+    let mut ov = ServerConfigOverrides::default();
+    let Some(rest_cfg) = raw_line.strip_prefix("CONFIG:") else {
+        return Ok((ov, raw_line));
+    };
+    let (cfg_s, after_cfg) = rest_cfg
+        .split_once('|')
+        .ok_or_else(|| format!("invalid CONFIG:<k=v,...>|<prompt> line: {raw_line}"))?;
+    for kv in cfg_s.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| format!("invalid CONFIG entry '{kv}': expected key=value"))?;
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "mod_thresh" => ov.mod_thresh = Some(parse_mod_thresh(val)?),
+            "mlp_top_p" => ov.mlp_top_p = Some(parse_top_p_arg(val, "mlp_top_p")?),
+            "head_top_p" => ov.head_top_p = Some(parse_top_p_arg(val, "head_top_p")?),
+            "max_tokens" => {
+                let mt: usize = val.parse().map_err(|_| format!("invalid max_tokens '{val}'"))?;
+                ov.max_tokens = Some(mt);
+            }
+            "va_mirror_reset" => {
+                ov.va_mirror_reset = match val {
+                    "1" | "true" | "yes" => true,
+                    "0" | "false" | "no" => false,
+                    _ => return Err(format!("invalid va_mirror_reset '{val}'")),
+                };
+            }
+            _ => return Err(format!("unknown CONFIG key '{key}'")),
+        }
+    }
+    Ok((ov, after_cfg))
 }
 
 fn default_assistant_min_margin(has_assistant: bool, has_byte_head: bool) -> f32 {
@@ -4889,6 +4942,38 @@ fn run() -> Result<(), String> {
     let cca_depth_probe_out = get("--cca-depth-probe");
     let cca_probe_layers_arg = get("--cca-probe-layers");
     let va_mirror_exp_out = get("--va-mirror-exp");
+    let va_mirror_cascade = args.iter().any(|a| a == "--va-mirror-cascade");
+    let va_mirror_max_hamming: u32 = match get("--va-mirror-max-hamming") {
+        Some(s) => {
+            let v: u32 = s.parse().map_err(|_| format!("invalid --va-mirror-max-hamming '{s}'"))?;
+            if v > 16 {
+                return Err(format!("--va-mirror-max-hamming must be <= 16, got {v}"));
+            }
+            v
+        }
+        None => 4,
+    };
+    let va_mirror_max_streak: usize = match get("--va-mirror-max-streak") {
+        Some(s) => {
+            let v: usize = s.parse().map_err(|_| format!("invalid --va-mirror-max-streak '{s}'"))?;
+            if !(1..=8).contains(&v) {
+                return Err(format!("--va-mirror-max-streak must be in 1..=8, got {v}"));
+            }
+            v
+        }
+        None => 4,
+    };
+    let va_mirror_min_support: u8 = match get("--va-mirror-min-support") {
+        Some(s) => {
+            let v: u8 = s.parse().map_err(|_| format!("invalid --va-mirror-min-support '{s}'"))?;
+            if v < 1 {
+                return Err(format!("--va-mirror-min-support must be >= 1, got {v}"));
+            }
+            v
+        }
+        None => 1,
+    };
+    let server_stdin = args.iter().any(|a| a == "--server-stdin");
     let va_meaning_cache_depth: Option<usize> = match get("--va-meaning-cache") {
         Some(s) => Some(s.parse().map_err(|_| format!("invalid --va-meaning-cache '{s}'"))?),
         None => None,
@@ -5069,6 +5154,9 @@ fn run() -> Result<(), String> {
         Some(s) => parse_layer_spec(s, cfg.n_layers)?,
         None => HashSet::new(),
     };
+    if server_stdin && prompt_batch_arg.is_some() {
+        return Err("--server-stdin and --prompt-batch are mutually exclusive".into());
+    }
     let batch_prompts: Vec<String> = if let Some(ref pbf) = prompt_batch_arg {
         let raw = fs::read_to_string(pbf).map_err(|e| format!("read --prompt-batch {pbf}: {e}"))?;
         let lines: Vec<String> = raw
@@ -5084,7 +5172,8 @@ fn run() -> Result<(), String> {
     } else {
         vec![prompt_text.clone()]
     };
-    let is_multi_prompt = batch_prompts.len() > 1;
+    let batch_total = batch_prompts.len();
+    let is_multi_prompt = batch_total > 1 || server_stdin;
     let batch_has_images = batch_prompts.iter().any(|l| l.starts_with("IMAGE:"));
     if is_multi_prompt && (dump_seq_logits.is_some() || eval_teacher_logits.is_some()) {
         return Err("--dump-seq-logits and --eval-teacher-logits require a single prompt sequence".into());
@@ -6265,7 +6354,55 @@ fn run() -> Result<(), String> {
         }
     }
 
-    for (prompt_idx, raw_line) in batch_prompts.iter().enumerate() {
+    let mut va_mirror_state: Option<(MirrorProjector, VaMirrorArena)> = if va_mirror_cascade {
+        let proj = MirrorProjector::new(rt.cfg.d);
+        let arena = VaMirrorArena::reserve_default()?;
+        eprintln!(
+            "[run31b] VA Mirror Cascade active: va_reserved_gib={:.2} max_hamming={va_mirror_max_hamming} max_streak={va_mirror_max_streak} min_support={va_mirror_min_support}",
+            arena.va_reserved_gib()
+        );
+        Some((proj, arena))
+    } else {
+        None
+    };
+
+    let stdin_handle = std::io::stdin();
+    let mut stdin_lines = if server_stdin {
+        println!("SERVER31B_READY");
+        let _ = std::io::stdout().flush();
+        Some(stdin_handle.lock().lines())
+    } else {
+        None
+    };
+    let mut batch_iter = batch_prompts.into_iter().enumerate();
+    let mut stdin_prompt_idx = 0usize;
+    loop {
+        let (prompt_idx, raw_line): (usize, String) = if let Some(ref mut lines_it) = stdin_lines {
+            let mut picked: Option<String> = None;
+            for line_res in lines_it.by_ref() {
+                let l = line_res.map_err(|e| format!("read --server-stdin line: {e}"))?;
+                let lt = l.trim();
+                if lt.is_empty() || lt.starts_with('#') {
+                    continue;
+                }
+                picked = Some(lt.to_string());
+                break;
+            }
+            let Some(p_line) = picked else {
+                break;
+            };
+            if p_line == "EXIT" || p_line == "QUIT" {
+                break;
+            }
+            let idx = stdin_prompt_idx;
+            stdin_prompt_idx += 1;
+            (idx, p_line)
+        } else {
+            let Some((idx, p_line)) = batch_iter.next() else {
+                break;
+            };
+            (idx, p_line)
+        };
         if prompt_idx > 0 {
             rt.truncate_kv(0)?;
             rt.cs_skipped_blocks = 0;
@@ -6288,8 +6425,29 @@ fn run() -> Result<(), String> {
             rt.prof_steps = 0;
             rt.ssd_bytes_read = 0;
         }
+        rt.mod_thresh = mod_thresh;
+        rt.mlp_top_p = mlp_top_p;
+        rt.attn_head_top_p = attn_head_top_p;
         let mut cur_max_tokens = max_tokens;
-        let mut line_body: &str = raw_line.as_str();
+        let (cfg_ov, after_cfg) = parse_server_config_prefix(raw_line.as_str())?;
+        if let Some(mt) = cfg_ov.mod_thresh {
+            rt.mod_thresh = mt;
+        }
+        if let Some(mp) = cfg_ov.mlp_top_p {
+            rt.mlp_top_p = mp;
+        }
+        if let Some(hp) = cfg_ov.head_top_p {
+            rt.attn_head_top_p = hp;
+        }
+        if let Some(mt) = cfg_ov.max_tokens {
+            cur_max_tokens = mt;
+        }
+        if cfg_ov.va_mirror_reset {
+            if let Some((_, ref mut arena)) = va_mirror_state {
+                *arena = VaMirrorArena::reserve_default()?;
+            }
+        }
+        let mut line_body: &str = after_cfg;
         if let Some(rest_mt) = line_body.strip_prefix("MAX_TOKENS:") {
             let (mt_s, after_mt) = rest_mt
                 .split_once('|')
@@ -6330,7 +6488,8 @@ fn run() -> Result<(), String> {
             };
         let active_vision: Option<&(usize, Vec<f32>)> = cur_vision_override.as_ref().or(vision_soft.as_ref());
         if is_multi_prompt {
-            println!("=== BATCH_PROMPT {}/{} prompt={cur_prompt_text:?} ===", prompt_idx + 1, batch_prompts.len());
+            let disp_total = if server_stdin { "stdin".to_string() } else { batch_total.to_string() };
+            println!("=== BATCH_PROMPT {}/{} prompt={cur_prompt_text:?} ===", prompt_idx + 1, disp_total);
         }
 
     let ids: Vec<u32> = if let Some(ref in_ppm) = optical_ctx_in {
@@ -6645,6 +6804,11 @@ fn run() -> Result<(), String> {
         let mut tier1_unverified: Vec<u32> = Vec::new();
         let vocab = rt.cfg.vocab;
         let d_hidden = rt.cfg.d;
+        let mut va_spec_pending_l8: Vec<f32> = Vec::new();
+        let mut va_spec_codes: Vec<VaMirrorCode> = Vec::new();
+        let mut va_spec_upper_pos = ids.len();
+        let mut va_spec_hits = 0usize;
+        let mut va_spec_misses = 0usize;
 
         while let Some(y0) = pending.take() {
             let step_idx = generated.len();
@@ -6654,6 +6818,112 @@ fn run() -> Result<(), String> {
             println!("[STEP {step_idx}] id={y0} text={:?}", tk.decode(&[y0]));
             if eos.contains(&y0) || generated.len() >= cur_max_tokens {
                 break;
+            }
+
+            if tier1_unverified.is_empty() {
+                if let Some((ref proj, ref mut arena)) = va_mirror_state {
+                    let td_va = std::time::Instant::now();
+                    let pos_l0 = rt.layer_kv_len(0);
+                    let step_e = rt.embed_batch(&[y0])?;
+                    let h8 = rt.forward_batch_with_embeds_layers_raw(step_e, 1, pos_l0, false, None, None, 0, 8)?;
+                    let c8 = proj.encode_state(&h8)?;
+                    va_spec_pending_l8.extend_from_slice(&h8);
+                    va_spec_codes.push(c8);
+
+                    let hit_opt = arena
+                        .query(1, c8, va_mirror_max_hamming)
+                        .filter(|h| h.support >= va_mirror_min_support && va_spec_codes.len() < va_mirror_max_streak);
+                    if let Some(hit) = hit_opt {
+                        va_spec_hits += 1;
+                        pending = Some(hit.out_tok);
+                        eprintln!(
+                            "[run31b] spec va_mirror step={step_idx} HIT dist={} support={} streak={} in {:.3}s",
+                            hit.hamming_dist,
+                            hit.support,
+                            va_spec_codes.len(),
+                            td_va.elapsed().as_secs_f64()
+                        );
+                        continue;
+                    }
+
+                    va_spec_misses += 1;
+                    let k_pend = va_spec_codes.len();
+                    let pend_buf = std::mem::take(&mut va_spec_pending_l8);
+                    let n_layers_tot = rt.cfg.n_layers;
+                    let orig_mlp = rt.mlp_top_p;
+                    let orig_head = rt.attn_head_top_p;
+                    let orig_mod = rt.mod_thresh;
+                    let orig_mod_z = rt.mod_zero_kv;
+                    let orig_cca_sp = rt.cca_sparse_active;
+                    if cortical_cascade_tau.is_some() {
+                        rt.mlp_top_p = cascade_mlp_top_p;
+                        if rt.head_router.is_some() {
+                            rt.attn_head_top_p = cascade_head_top_p;
+                        }
+                        if rt.cortical_router.as_ref().is_some_and(|c| c.has_mod_gate()) {
+                            rt.mod_thresh = cascade_mod_thresh;
+                            rt.mod_zero_kv = cascade_mod_zero_kv;
+                        }
+                        if rt.cca_layer_policies.is_some() {
+                            rt.cca_sparse_active = true;
+                        }
+                    }
+                    let flush_res = rt.forward_batch_with_embeds_layers_raw(
+                        pend_buf,
+                        k_pend,
+                        va_spec_upper_pos,
+                        false,
+                        None,
+                        None,
+                        8,
+                        n_layers_tot,
+                    );
+                    rt.mlp_top_p = orig_mlp;
+                    rt.attn_head_top_p = orig_head;
+                    rt.mod_thresh = orig_mod;
+                    rt.mod_zero_kv = orig_mod_z;
+                    rt.cca_sparse_active = orig_cca_sp;
+                    let h_top = flush_res?;
+                    va_spec_upper_pos += k_pend;
+                    let last_h_top = &h_top[(k_pend - 1) * d_hidden..k_pend * d_hidden];
+                    let h_norm = rt.finalize_hidden_states(last_h_top, 1, n_layers_tot, false)?;
+                    let mut l = rt.compute_logits(&h_norm)?;
+                    if let Some(ref mut gate) = tri_gate {
+                        let (cap, _dec) = evaluate_tri_modal_step(
+                            step_idx + 1,
+                            &h_norm,
+                            &mut l,
+                            true,
+                            lmhead_cs_sieve,
+                            cs_skip_thresh,
+                            c8d_cold_va,
+                            &mut rt,
+                            gate,
+                            tri_modal_gate,
+                        )?;
+                        if tri_modal_gate {
+                            tri_draft_cap = cap;
+                        }
+                    }
+                    apply_degeneracy_guard(&mut l, &ids, &generated);
+                    let pred = argmax_f32(&l);
+                    if let Some(&last_c8) = va_spec_codes.last() {
+                        if let Ok(oe) = rt.embed_token_ro(pred) {
+                            if let Ok(oc) = proj.encode_state(&oe) {
+                                arena.insert(1, last_c8, pred, oc.sig24);
+                            }
+                        }
+                    }
+                    va_spec_codes.clear();
+                    last_backbone_h = h_norm;
+                    pending = Some(pred);
+                    eprintln!(
+                        "[run31b] spec va_mirror step={step_idx} MISS (flush k={k_pend}) in {:.2}s vm={:?}",
+                        td_va.elapsed().as_secs_f64(),
+                        proc_status_kb()
+                    );
+                    continue;
+                }
             }
 
             let cur_kv_len = rt.layer_kv_len(0);
@@ -7331,6 +7601,110 @@ fn run() -> Result<(), String> {
                 cascade_tier3_s * 1000.0,
             );
         }
+        if let Some((_, ref arena)) = va_mirror_state {
+            let tot_m = va_spec_hits + va_spec_misses;
+            let hit_rate = if tot_m > 0 { va_spec_hits as f64 / tot_m as f64 } else { 0.0 };
+            println!(
+                "VAMIRROR31B hits={va_spec_hits} misses={va_spec_misses} hit_rate={hit_rate:.3} faulted_kb={} writes={} max_hamming={va_mirror_max_hamming} max_streak={va_mirror_max_streak}",
+                arena.faulted_ram_kb(),
+                arena.total_writes,
+            );
+        }
+    } else if let Some((ref proj, ref mut arena)) = va_mirror_state {
+        let d_h = rt.cfg.d;
+        let n_layers_tot = rt.cfg.n_layers;
+        let mut logits = prefill_logits;
+        let mut cur_tok = argmax_f32(&logits);
+        let mut pending_l8_states: Vec<f32> = Vec::new();
+        let mut pending_l8_codes: Vec<VaMirrorCode> = Vec::new();
+        let mut upper_pos = ids.len();
+        let mut pos_l = ids.len();
+        let mut mirror_hits = 0usize;
+        let mut mirror_misses = 0usize;
+        for step in 0..cur_max_tokens {
+            generated.push(cur_tok);
+            let tok_txt = tk.decode(&[cur_tok]);
+            println!("[STEP {step}] id={cur_tok} text={tok_txt:?}");
+            if eos.contains(&cur_tok) || step + 1 >= cur_max_tokens {
+                break;
+            }
+            let td = std::time::Instant::now();
+            let step_e = rt.embed_batch(&[cur_tok])?;
+            let h8 = rt.forward_batch_with_embeds_layers_raw(step_e, 1, pos_l, false, None, None, 0, 8)?;
+            let c8 = proj.encode_state(&h8)?;
+            pending_l8_states.extend_from_slice(&h8);
+            pending_l8_codes.push(c8);
+            pos_l += 1;
+
+            let hit_opt = arena
+                .query(1, c8, va_mirror_max_hamming)
+                .filter(|h| h.support >= va_mirror_min_support && pending_l8_codes.len() < va_mirror_max_streak);
+            if let Some(hit) = hit_opt {
+                mirror_hits += 1;
+                cur_tok = hit.out_tok;
+                eprintln!(
+                    "[run31b] va_mirror step {step} HIT dist={} support={} streak={} in {:.3}s",
+                    hit.hamming_dist,
+                    hit.support,
+                    pending_l8_codes.len(),
+                    td.elapsed().as_secs_f64()
+                );
+            } else {
+                mirror_misses += 1;
+                let k_pend = pending_l8_codes.len();
+                let pend_buf = std::mem::take(&mut pending_l8_states);
+                let h_top = rt.forward_batch_with_embeds_layers_raw(
+                    pend_buf,
+                    k_pend,
+                    upper_pos,
+                    false,
+                    None,
+                    None,
+                    8,
+                    n_layers_tot,
+                )?;
+                upper_pos += k_pend;
+                let last_h_top = &h_top[(k_pend - 1) * d_h..k_pend * d_h];
+                let h_norm = rt.finalize_hidden_states(last_h_top, 1, n_layers_tot, false)?;
+                logits = rt.compute_logits(&h_norm)?;
+                if let Some(ref mut gate) = tri_gate {
+                    let _ = evaluate_tri_modal_step(
+                        step + 1,
+                        &h_norm,
+                        &mut logits,
+                        true,
+                        lmhead_cs_sieve,
+                        cs_skip_thresh,
+                        c8d_cold_va,
+                        &mut rt,
+                        gate,
+                        tri_modal_gate,
+                    )?;
+                }
+                apply_degeneracy_guard(&mut logits, &ids, &generated);
+                cur_tok = argmax_f32(&logits);
+                if let Some(&last_c8) = pending_l8_codes.last() {
+                    if let Ok(oe) = rt.embed_token_ro(cur_tok) {
+                        if let Ok(oc) = proj.encode_state(&oe) {
+                            arena.insert(1, last_c8, cur_tok, oc.sig24);
+                        }
+                    }
+                }
+                pending_l8_codes.clear();
+                eprintln!(
+                    "[run31b] va_mirror step {step} MISS (flush k={k_pend}) in {:.2}s vm={:?}",
+                    td.elapsed().as_secs_f64(),
+                    proc_status_kb()
+                );
+            }
+        }
+        let tot_m = mirror_hits + mirror_misses;
+        let hit_rate = if tot_m > 0 { mirror_hits as f64 / tot_m as f64 } else { 0.0 };
+        println!(
+            "VAMIRROR31B hits={mirror_hits} misses={mirror_misses} hit_rate={hit_rate:.3} faulted_kb={} writes={} max_hamming={va_mirror_max_hamming} max_streak={va_mirror_max_streak}",
+            arena.faulted_ram_kb(),
+            arena.total_writes,
+        );
     } else {
         let mut logits = prefill_logits;
         for step in 0..cur_max_tokens {
@@ -7422,6 +7796,10 @@ fn run() -> Result<(), String> {
         }
     }
     print_runtime_telemetry(&rt, pinned_bytes, embed_bytes, prefill_s, decode_s);
+    if server_stdin {
+        println!("SERVER31B_DONE prompt_idx={prompt_idx}");
+        let _ = std::io::stdout().flush();
+    }
     }
     Ok(())
 }
@@ -8134,5 +8512,27 @@ mod tests {
             }
         }
         assert!(causal_self_attn_independent_trajs(&q_batch, &k_batch, &v_batch, seq_len, 4, 0, n_heads, n_kv, hd, sw, 1, &mut packed_ctx).is_err());
+    }
+
+    #[test]
+    fn parse_server_config_prefix_extracts_overrides_and_prompt() {
+        let (ov0, rest0) = parse_server_config_prefix("Plain prompt text").unwrap();
+        assert_eq!(ov0, ServerConfigOverrides::default());
+        assert_eq!(rest0, "Plain prompt text");
+
+        let (ov1, rest1) = parse_server_config_prefix(
+            "CONFIG:mod_thresh=0.25,mlp_top_p=0.60,head_top_p=0.70,max_tokens=16,va_mirror_reset=true|MAX_TOKENS:16|What is 2+2?",
+        )
+        .unwrap();
+        assert_eq!(ov1.mod_thresh, Some(0.25));
+        assert_eq!(ov1.mlp_top_p, Some(0.60));
+        assert_eq!(ov1.head_top_p, Some(0.70));
+        assert_eq!(ov1.max_tokens, Some(16));
+        assert!(ov1.va_mirror_reset);
+        assert_eq!(rest1, "MAX_TOKENS:16|What is 2+2?");
+
+        assert!(parse_server_config_prefix("CONFIG:unknown_key=1|hi").is_err());
+        assert!(parse_server_config_prefix("CONFIG:mod_thresh=1.5|hi").is_err());
+        assert!(parse_server_config_prefix("CONFIG:mlp_top_p=0.0|hi").is_err());
     }
 }
