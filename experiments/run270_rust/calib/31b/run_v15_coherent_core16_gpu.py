@@ -59,7 +59,7 @@ import train_cortical_router as crtr  # noqa: E402
 import v4_corpus  # noqa: E402
 import run_v14_earlyexit_eagle3_gpu as v14  # noqa: E402
 
-V15_REVISION = "v15_0_coherent_core16_lora128_zero1b_ste_ee_crtr"
+V15_REVISION = "v15_1_coherent_core16_channel_fp32lora_dense_ste_ee"
 V15_CORE16_LAYERS: Tuple[int, ...] = (0, 1, 5, 11, 20, 24, 26, 28, 29, 36, 41, 46, 48, 49, 55, 59)
 V15_CORE16_SET = frozenset(V15_CORE16_LAYERS)
 
@@ -100,12 +100,12 @@ def is_decontaminated_text(text: str) -> bool:
 
 
 def format_gemma4_chat_prompt(prompt: str) -> str:
-    """Exact Gemma 4 single-turn user->model prompt matching `run31b.rs` `<|turn>` template."""
-    return f"<|turn>user\n{prompt}<turn|>\n<|turn>model\n<|thought>\n<thought|>"
+    """Exact Gemma 4 single-turn user->model prompt matching `run31b.rs` `<|turn>` and `<|channel>` template."""
+    return f"<|turn>user\n{prompt}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
 
 
 def format_gemma4_chat_sample(user_prompt: str, assistant_answer: str) -> str:
-    return f"<|turn>user\n{user_prompt}<turn|>\n<|turn>model\n<|thought>\n<thought|>{assistant_answer}<turn|>"
+    return f"<|turn>user\n{user_prompt}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>{assistant_answer}<turn|>"
 
 
 def get_v15_proj_spec(layer_idx: int, pname: str) -> Tuple[int, int, int, bool, bool]:
@@ -184,14 +184,14 @@ class LoRALinear(nn.Module):
         self.rank = r
         self.scaling = float(alpha) / float(max(1, r))
         dev = next(base_linear.parameters()).device if any(True for _ in base_linear.parameters()) else base_linear.weight_packed.device
-        dt = torch.bfloat16 if (dev.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
-        self.lora_a = nn.Parameter(torch.empty((r, self.in_features), device=dev, dtype=dt))
-        self.lora_b = nn.Parameter(torch.zeros((self.out_features, r), device=dev, dtype=dt))
+        self.lora_a = nn.Parameter(torch.empty((r, self.in_features), device=dev, dtype=torch.float32))
+        self.lora_b = nn.Parameter(torch.zeros((self.out_features, r), device=dev, dtype=torch.float32))
         nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5.0))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         base_out = self.base(x)
-        delta = F.linear(F.linear(x.to(self.lora_a.dtype), self.lora_a), self.lora_b) * self.scaling
+        dt_act = base_out.dtype
+        delta = F.linear(F.linear(x.to(dt_act), self.lora_a.to(dt_act)), self.lora_b.to(dt_act)) * self.scaling
         return base_out + delta.to(base_out.dtype)
 
     @torch.no_grad()
@@ -543,23 +543,31 @@ def verify_layer_math_parity(
     sample_ids: torch.Tensor,
     cfg: Dict[str, Any],
     device: torch.device,
-) -> float:
-    """Verify Core16LayerModule matches HF Gemma 4 text layer 0..5 exact activations (`cos > 0.995`)."""
+) -> Tuple[float, bool]:
+    """Verify L0..L5 layer parity AND h_last -> final_norm -> embed_w logit parity (`cos > 0.995`)."""
     layers, embed_tokens, _lm_head, _ = v14._find_lm_components(hf_model)
     test_ids = sample_ids[:1, : min(32, sample_ids.shape[1])].to(device)
+    last_idx = len(layers) - 1
     captured: Dict[int, torch.Tensor] = {}
 
-    def _hook(_mod, _inp, out):
-        hs = out[0] if isinstance(out, tuple) else out
-        captured[5] = hs.detach().float()
+    def _make_hk(li_k: int):
+        def _hook(_mod, _inp, out):
+            hs = out[0] if isinstance(out, tuple) else out
+            captured[li_k] = hs.detach().float()
+        return _hook
 
-    hk = layers[5].register_forward_hook(_hook)
+    hk5 = layers[5].register_forward_hook(_make_hk(5))
+    hkl = layers[last_idx].register_forward_hook(_make_hk(last_idx))
     try:
-        _ = hf_model(input_ids=test_ids, use_cache=False)
+        out_ref = hf_model(input_ids=test_ids, use_cache=False)
+        ref_logits = out_ref.logits.detach().float()
+        del out_ref
     finally:
-        hk.remove()
+        hk5.remove()
+        hkl.remove()
 
     ref_h5 = captured[5]
+    h_last = captured[last_idx]
     max_seq = int(test_ids.shape[1])
     cs_s, sn_s = make_rope_tables(max_seq, cfg["theta_l"], int(round(cfg["hd_s"] * cfg["part_l"])), cfg["hd_s"], device)
     cs_g, sn_g = make_rope_tables(max_seq, cfg["theta_g"], int(round(cfg["hd_f"] * cfg["part_g"])), cfg["hd_f"], device)
@@ -590,7 +598,25 @@ def verify_layer_math_parity(
     print(f"[V15 Parity Check L0..L5 vs HF] cosine={cos:.6f}", flush=True)
     if cos < 0.99:
         raise RuntimeError(f"Core16LayerModule forward parity mismatch against HF model: cos={cos:.6f}")
-    return cos
+
+    lm_root = hf_model.model.language_model if hasattr(hf_model, "model") and hasattr(hf_model.model, "language_model") else hf_model
+    norm_mod = getattr(lm_root, "norm", None) or getattr(hf_model, "norm", None)
+    assert norm_mod is not None, "Could not locate final RMSNorm for logit parity check"
+    hn_ref = rmsn_fn(h_last, norm_mod.weight.detach().float(), cfg["eps"])
+    my_raw = F.linear(hn_ref.to(embed_tokens.weight.dtype), embed_tokens.weight).float()
+    cos_raw = float(F.cosine_similarity(my_raw.reshape(-1, cfg["vocab_size"]), ref_logits.reshape(-1, cfg["vocab_size"]), dim=-1).mean().item())
+    has_cap = cfg.get("softcap") is not None and float(cfg["softcap"]) > 0.0
+    cos_cap = (
+        float(F.cosine_similarity(apply_softcap(my_raw, cfg["softcap"]).reshape(-1, cfg["vocab_size"]), ref_logits.reshape(-1, cfg["vocab_size"]), dim=-1).mean().item())
+        if has_cap
+        else cos_raw
+    )
+    hf_already_capped = bool(has_cap and cos_cap > cos_raw)
+    print(f"[V15 Logit Parity h_last->lm_head] cos_raw={cos_raw:.6f} cos_cap={cos_cap:.6f} hf_already_capped={hf_already_capped}", flush=True)
+    if max(cos_raw, cos_cap) < 0.995:
+        raise RuntimeError(f"Logit parity mismatch h_last->lm_head: cos_raw={cos_raw:.6f}, cos_cap={cos_cap:.6f}")
+    del test_ids, captured, ref_h5, h_last, ref_logits, hn_ref, my_raw, h
+    return cos, hf_already_capped
 
 
 def _chunked_w4a16_dequant(self) -> torch.Tensor:
@@ -629,6 +655,7 @@ def collect_v15_teacher_cache(
     topk: int = 64,
     batch_size: int = 2,
     device: torch.device = torch.device("cuda"),
+    already_softcapped: bool = False,
 ) -> Dict[str, torch.Tensor]:
     """Capture teacher Top-K probabilities (`K=64`) and intermediate hidden states at anchor depths."""
     captured: Dict[int, torch.Tensor] = {}
@@ -659,7 +686,9 @@ def collect_v15_teacher_cache(
         chunk_tv: List[torch.Tensor] = []
         for s0 in range(0, seq_len_b, 32):
             s1 = min(s0 + 32, seq_len_b)
-            lg_c = apply_softcap(logits_all[:, s0:s1, :].float(), softcap)
+            lg_c = logits_all[:, s0:s1, :].float()
+            if not already_softcapped:
+                lg_c = apply_softcap(lg_c, softcap)
             top_lg, ti_c = torch.topk(lg_c, k=topk, dim=-1)
             tv_c = F.softmax(top_lg, dim=-1)
             tv_c = tv_c / tv_c.sum(dim=-1, keepdim=True).clamp_min(1e-9)
@@ -847,24 +876,83 @@ def train_stage1_lora_healing(
     cs_s, sn_s = make_rope_tables(seq_len, cfg["theta_l"], int(round(cfg["hd_s"] * cfg["part_l"])), cfg["hd_s"], dev)
     cs_g, sn_g = make_rope_tables(seq_len, cfg["theta_g"], int(round(cfg["hd_f"] * cfg["part_g"])), cfg["hd_f"], dev)
 
-    params: List[torch.Tensor] = [final_norm_w]
+    decay_params: List[torch.Tensor] = []
+    nodecay_params: List[torch.Tensor] = [final_norm_w]
     for mod in kept_modules:
-        for p in mod.parameters():
-            if p.requires_grad:
-                params.append(p)
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.01)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=max(1e-6, lr * 0.04))
+        for pname, p in mod.named_parameters():
+            if not p.requires_grad:
+                continue
+            if "lora_" in pname:
+                decay_params.append(p)
+            else:
+                nodecay_params.append(p)
+    params: List[torch.Tensor] = decay_params + nodecay_params
+    opt = torch.optim.AdamW(
+        [
+            {"params": decay_params, "weight_decay": 0.01},
+            {"params": nodecay_params, "weight_decay": 0.0},
+        ],
+        lr=lr,
+    )
+    warmup_steps = min(30, max(1, steps // 15))
+    min_ratio = max(1e-6, lr * 0.04) / max(1e-9, lr)
+
+    def _lr_lambda(cur_step: int) -> float:
+        if cur_step < warmup_steps:
+            return float(cur_step + 1) / float(max(1, warmup_steps))
+        prog = float(cur_step - warmup_steps) / float(max(1, steps - warmup_steps))
+        prog = min(1.0, max(0.0, prog))
+        return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda)
 
     n_tr = int(train_data["input_ids"].shape[0])
     anchor_set = set(anchor_layers)
     t0 = time.time()
     last_kl = 0.0
     last_cos = 0.0
+    is_lt35_gpu = dev.type == "cuda" and (torch.cuda.get_device_properties(dev).total_memory / (1024**3) < 35.0)
+    micro_bs = 1 if is_lt35_gpu else min(2, batch_seqs, n_tr)
+    n_acc = max(1, batch_seqs // micro_bs)
+
+    best_val_nll = float("inf")
+    best_state: Optional[Dict[str, Any]] = None
+    eval_every = max(1, steps // 4) if steps >= 20 else 0
+
+    def _run_mid_eval(ev_step: int) -> None:
+        nonlocal best_val_nll, best_state
+        v_ev = evaluate_core16_bf16_val(kept_modules, embed_w, final_norm_w, val_data, cfg)
+        print(
+            f"[V15 Stage1 Eval] step={ev_step}/{steps} val_nll={v_ev['val_nll']:.4f} "
+            f"val_ppl={v_ev['val_ppl']:.3f} val_top1_agree={v_ev['val_top1_agree']:.4f}",
+            flush=True,
+        )
+        if tokenizer is not None:
+            probes = greedy_generate_core16_bf16(
+                kept_modules, embed_w, final_norm_w, cfg, tokenizer, UNSEEN_EVAL_PROMPTS[:3], max_new_tokens=20
+            )
+            for pr in probes:
+                print(f"  [Probe step={ev_step}] Q: {pr['prompt']!r} -> A: {pr['output']!r}", flush=True)
+        if v_ev["val_nll"] < best_val_nll:
+            best_val_nll = float(v_ev["val_nll"])
+            best_state = {
+                "step": int(ev_step),
+                "final_norm_w": final_norm_w.detach().cpu().clone(),
+                "layers": {
+                    mod.layer_idx: {k: v.detach().cpu().clone() for k, v in mod.state_dict().items() if "base." not in k}
+                    for mod in kept_modules
+                },
+            }
+            if drive_dir is not None and steps >= 100 and ev_step > 0:
+                ckpt_p = out_dir / "v15_stage1_lora_ckpt.pt"
+                torch.save(best_state, ckpt_p)
+                v14.atomic_sync_dir(out_dir, drive_dir, [ckpt_p.name])
+
+    if steps >= 20:
+        _run_mid_eval(0)
 
     for step in range(1, steps + 1):
         opt.zero_grad()
-        micro_bs = min(2, batch_seqs, n_tr)
-        n_acc = max(1, batch_seqs // micro_bs)
         do_sparse = (steps - step) < sparse_tail_steps and (step % 2 == 0)
         hk = V15_HEAD_TOP_P if do_sparse else 1.0
         mk = V15_CRTR_TOP_P if do_sparse else 1.0
@@ -895,9 +983,9 @@ def train_stage1_lora_healing(
                     anchor_cnt += 1
 
             hn = rmsn_fn(h, final_norm_w, cfg["eps"])
-            lgs = F.linear(hn.to(embed_w.dtype), embed_w).float()
-            kl = compute_topk_kl_with_tail(lgs, tk_idx, tk_prob, softcap=cfg["softcap"], temp=1.5)
-            ce = F.cross_entropy(apply_softcap(lgs.float(), cfg["softcap"]).reshape(-1, cfg["vocab_size"]), t1_b.reshape(-1))
+            lgs_cap = apply_softcap(F.linear(hn.to(embed_w.dtype), embed_w).float(), cfg["softcap"])
+            kl = compute_topk_kl_with_tail(lgs_cap, tk_idx, tk_prob, softcap=None, temp=1.5)
+            ce = F.cross_entropy(lgs_cap.reshape(-1, cfg["vocab_size"]), t1_b.reshape(-1))
             anc_mean = anchor_loss / float(max(1, anchor_cnt))
             loss = (kl + 0.15 * ce + lam * anc_mean) / float(n_acc)
             loss.backward()
@@ -916,26 +1004,31 @@ def train_stage1_lora_healing(
                 f"[V15 Stage1 LoRA] step={step}/{steps} sparse={do_sparse} kl={last_kl:.4f} ce={ce_acc:.4f} anchor_cos={last_cos:.4f}",
                 flush=True,
             )
-        if drive_dir is not None and steps >= 600 and step % 450 == 0:
-            ckpt_p = out_dir / "v15_stage1_lora_ckpt.pt"
-            torch.save(
-                {
-                    "step": step,
-                    "final_norm_w": final_norm_w.detach().cpu(),
-                    "layers": {mod.layer_idx: {k: v.detach().cpu() for k, v in mod.state_dict().items() if "base." not in k} for mod in kept_modules},
-                },
-                ckpt_p,
-            )
-            v14.atomic_sync_dir(out_dir, drive_dir, [ckpt_p.name])
+        if eval_every > 0 and (step % eval_every == 0 or step == steps):
+            _run_mid_eval(step)
+
+    if steps >= 20 and best_state is not None:
+        print(f"[V15 Stage1] Restoring best val_nll={best_val_nll:.4f} checkpoint from step={best_state['step']}", flush=True)
+        final_norm_w.data.copy_(best_state["final_norm_w"].to(device=dev, dtype=final_norm_w.dtype))
+        for mod in kept_modules:
+            mod.load_state_dict(best_state["layers"][mod.layer_idx], strict=False)
 
     val_dense = evaluate_core16_bf16_val(kept_modules, embed_w, final_norm_w, val_data, cfg)
     val_sparse = evaluate_core16_bf16_val(kept_modules, embed_w, final_norm_w, val_data, cfg, head_keep_frac=V15_HEAD_TOP_P, mlp_keep_frac=V15_CRTR_TOP_P)
+    print(f"[Gate 1 Val] dense={val_dense} sparse={val_sparse}", flush=True)
     samples = []
     if tokenizer is not None:
         samples = greedy_generate_core16_bf16(kept_modules, embed_w, final_norm_w, cfg, tokenizer, UNSEEN_EVAL_PROMPTS, max_new_tokens=20)
         print("[Gate 1 Live Unseen BF16 Samples]", flush=True)
         for s in samples:
             print(f"  Q: {s['prompt']!r} -> A: {s['output']!r}", flush=True)
+        if steps >= 100:
+            uniq_outs = {s["output"].strip() for s in samples}
+            if val_dense["val_ppl"] > 25.0 or len(uniq_outs) <= 1:
+                raise RuntimeError(
+                    f"[Gate 1 FAIL-CLOSED] Stage 1 collapsed or did not converge: "
+                    f"val_ppl={val_dense['val_ppl']}, unique_outputs={len(uniq_outs)} ({list(uniq_outs)[:2]})"
+                )
 
     return {
         "elapsed_s": round(time.time() - t0, 2),
@@ -1296,7 +1389,7 @@ def run_stage2_quant_and_e2e_qat(
             u_c = unpack_planes_to_units(extract_planes_u8(pb_c, r1 - r0, d_mod, bsize, 6).to(device), r1 - r0, bsize, *make_unpack_tables(device, torch.float32), 3)
             sc_c = sc_c_cpu.to(device)
         emb_pb[(r0 // 16) * tblk_emb : (r0 // 16) * tblk_emb + pb_c.size] = pb_c
-        emb_eff[r0:r1] = ((u_c * sc_c.unsqueeze(-1)).reshape(-1, bsize) @ h_gpu).reshape(r1 - r0, d_mod).to(torch.float16).cpu()
+        emb_eff[r0:r1] = v90.reconstruct_from_headers(u_c.reshape(r1 - r0, d_mod), sc_c, None, None, h_gpu).to(torch.float16).cpu()
         del w_c, w_rot, pb_c, u_c, sc_c
 
     # 2) Sequential calibration + packing over kept 16 layers
@@ -1546,13 +1639,14 @@ def run_stage2_quant_and_e2e_qat(
     cs_q_g, sn_q_g = make_rope_tables(seq_tr, cfg["theta_g"], int(round(cfg["hd_f"] * cfg["part_g"])), cfg["hd_f"], device)
 
     last_q_kl = 0.0
-    micro_bs_q = min(2, batch_seqs, n_tr)
+    is_lt35_q = device.type == "cuda" and (torch.cuda.get_device_properties(device).total_memory / (1024**3) < 35.0)
+    micro_bs_q = 1 if is_lt35_q else min(2, batch_seqs, n_tr)
     n_acc_q = max(1, batch_seqs // micro_bs_q)
     for step in range(1, qat_steps + 1):
         opt_q.zero_grad()
-        do_sp = (step % 2 == 0)
-        hk = V15_HEAD_TOP_P if do_sp else 1.0
-        mk = V15_CRTR_TOP_P if do_sp else 1.0
+        do_sp = False
+        hk = 1.0
+        mk = 1.0
         kl_acc = ce_acc = 0.0
 
         for _ in range(n_acc_q):
@@ -1573,9 +1667,9 @@ def run_stage2_quant_and_e2e_qat(
                     use_reentrant=False,
                 )
             hn = rmsn_fn(h, fn_q, cfg["eps"])
-            lgs = F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float()
-            kl_q = compute_topk_kl_with_tail(lgs, tk_idx, tk_prob, softcap=cfg["softcap"], temp=1.3)
-            ce_q = F.cross_entropy(apply_softcap(lgs, cfg["softcap"]).reshape(-1, vocab_sz), t1_b.reshape(-1))
+            lgs_cap = apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
+            kl_q = compute_topk_kl_with_tail(lgs_cap, tk_idx, tk_prob, softcap=None, temp=1.3)
+            ce_q = F.cross_entropy(lgs_cap.reshape(-1, vocab_sz), t1_b.reshape(-1))
             loss_q = (kl_q + 0.10 * ce_q) / float(n_acc_q)
             loss_q.backward()
             kl_acc += float(kl_q.item()) / float(n_acc_q)
@@ -1614,6 +1708,7 @@ def run_stage2_quant_and_e2e_qat(
 
     q_val_dense = _eval_q(1.0, 1.0)
     q_val_sparse = _eval_q(V15_HEAD_TOP_P, V15_CRTR_TOP_P)
+    print(f"[Gate 2 Val] dense={q_val_dense} sparse={q_val_sparse}", flush=True)
     q_samples = []
     if tokenizer is not None:
         eos_id = getattr(tokenizer, "eos_token_id", None) or 1
@@ -1629,7 +1724,7 @@ def run_stage2_quant_and_e2e_qat(
                     h = (F.embedding(inp_t, emb_eff_gpu) * cfg["escale"]).float()
                     for lyr in q_layers:
                         cs_r, sn_r = (cs_gg, sn_gg) if lyr["is_full"] else (cs_gs, sn_gs)
-                        h = forward_q_layer(h, lyr, cfg=cfg, cs_r=cs_r, sn_r=sn_r, bits_tbl=bits_tbl, lv_tbls=lv_tbls, h_mat=h_mat_c, head_keep_frac=V15_HEAD_TOP_P, mlp_keep_frac=V15_CRTR_TOP_P)
+                        h = forward_q_layer(h, lyr, cfg=cfg, cs_r=cs_r, sn_r=sn_r, bits_tbl=bits_tbl, lv_tbls=lv_tbls, h_mat=h_mat_c, head_keep_frac=1.0, mlp_keep_frac=1.0)
                     hn = rmsn_fn(h[:, -1:, :], fn_q, cfg["eps"])
                     lgs = apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
                     nxt = int(lgs.argmax(dim=-1).item())
@@ -1638,7 +1733,7 @@ def run_stage2_quant_and_e2e_qat(
                     if nxt == eos_id:
                         break
                 q_samples.append({"prompt": p, "output": tokenizer.decode(g_toks, skip_special_tokens=False), "tokens": len(g_toks)})
-        print("[Gate 2 Live Unseen Quantized-Sparse Samples]", flush=True)
+        print("[Gate 2 Live Unseen Quantized Samples]", flush=True)
         for s in q_samples:
             print(f"  Q: {s['prompt']!r} -> A: {s['output']!r}", flush=True)
 
@@ -1932,6 +2027,8 @@ def _selftest() -> int:
             assert not is_decontaminated_text("What is the capital of France?")
             assert not is_decontaminated_text("Compute 15 * 4 in your head.")
             assert is_decontaminated_text(format_gemma4_chat_sample("What is 37 * 19?", "703."))
+            assert "<|channel>thought\n<channel|>" in format_gemma4_chat_prompt("x")
+            assert "<|thought>" not in format_gemma4_chat_prompt("x")
             mock_tc = argparse.Namespace(
                 _name_or_path="",
                 allow_global_per_layer_attribute_access=False,
@@ -2074,9 +2171,7 @@ def _selftest() -> int:
                 ),
             )
             c16_bf = Core16LayerModule(59, mock_bf_lyr, is_full=True, k_eq_v=True, nh=4, nkv=2, hd=16, rot_d=4, eps=1e-6, window=32, lora_rank=4, lora_alpha=4.0)
-            for pname, p in c16_bf.named_parameters():
-                if "lora_" in pname:
-                    p.data = p.data.to(torch.bfloat16)
+            assert all(p.dtype == torch.float32 for n, p in c16_bf.named_parameters() if "lora_" in n)
             emb_bf = torch.randn((32, 64), dtype=torch.bfloat16) * 0.1
             fn_fp32 = nn.Parameter(torch.ones((64,), dtype=torch.float32))
             cfg_bf = {
@@ -2135,7 +2230,13 @@ def _selftest() -> int:
                 w_rec = (units * sc.unsqueeze(-1)).reshape(32, 64)
                 cos = float(F.cosine_similarity(w.reshape(-1), w_rec.reshape(-1), dim=0).item())
                 assert cos > 0.92, f"Low bitplane cos={cos} for mode={m_i}"
-            print("[Gate 3 PASS] Zero-1-Bit T16C pack/unpack fidelity (modes 4/5/6, cos > 0.92) verified", flush=True)
+            import run_v9_0_sparse_spinquant_qat_gpu as v90_st
+            pb_e, sc_e, _ = _pack_u8_bitplanes_cpu(torch.randn(64, 64), 64, 6)
+            bt_e, lts_e = make_unpack_tables(torch.device("cpu"), torch.float32)
+            u_2d = unpack_planes_to_units(extract_planes_u8(pb_e, 64, 64, 64, 6), 64, 64, bt_e, lts_e[6], 3).reshape(64, 64)
+            w_rec_2d = v90_st.reconstruct_from_headers(u_2d, sc_e, None, None, torch.eye(64))
+            assert w_rec_2d.shape == (64, 64) and torch.isfinite(w_rec_2d).all()
+            print("[Gate 3 PASS] Zero-1-Bit T16C pack/unpack fidelity (modes 4/5/6, cos > 0.92) & 2D embed reconstruct verified", flush=True)
         except Exception as e:
             failures += 1
             print(f"[Gate 3 FAIL] {e}", flush=True)
@@ -2251,11 +2352,11 @@ def run_v15_pipeline(args: argparse.Namespace) -> int:
     print(f"[V15] GPU={gpu_name} ({vram_gb:.2f} GiB) | RAM={sys_ram_gb:.1f} GiB | anchors={anchor_layers} | model={teacher_id} ({backend})", flush=True)
 
     if vram_gb < 35.0:
-        args.calib_seqs = min(args.calib_seqs, 640)
-        args.lora_rank = min(args.lora_rank, 96)
-        args.lora_steps = min(args.lora_steps, 1200)
-        args.sparse_tail_steps = min(args.sparse_tail_steps, 250)
-        args.qat_steps = min(args.qat_steps, 240)
+        args.calib_seqs = min(args.calib_seqs, 1024)
+        args.lora_rank = min(args.lora_rank, 64)
+        args.lora_steps = min(args.lora_steps, 600)
+        args.sparse_tail_steps = 0
+        args.qat_steps = min(args.qat_steps, 200)
         print(
             f"[V15 Auto-Budget <35GiB] calib_seqs={args.calib_seqs} lora_rank={args.lora_rank} "
             f"lora_steps={args.lora_steps} sparse_tail={args.sparse_tail_steps} qat_steps={args.qat_steps}",
@@ -2269,10 +2370,13 @@ def run_v15_pipeline(args: argparse.Namespace) -> int:
     cfg["softcap"] = softcap
     assert len(layers) == cfg["n_layers"]
 
+    probe_ids = tok.encode(format_gemma4_chat_prompt("What is 2 + 2?"), add_special_tokens=True)
+    print(f"[V15 Chat Template Check] len={len(probe_ids)} tail_ids={probe_ids[-8:]}", flush=True)
+
     train_ids, val_ids, corpus_stats = _build_decontaminated_v15_corpus(
         tok, total_seqs=args.calib_seqs, seq_len=args.seq_len, seed=args.seed
     )
-    parity_cos = verify_layer_math_parity(hf_model, train_ids, cfg, device)
+    parity_cos, hf_already_capped = verify_layer_math_parity(hf_model, train_ids, cfg, device)
     gc.collect()
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
@@ -2287,6 +2391,7 @@ def run_v15_pipeline(args: argparse.Namespace) -> int:
         "anchor_layers": list(anchor_layers),
         "n_train": int(train_ids.shape[0]),
         "n_val": int(val_ids.shape[0]),
+        "hf_already_capped": hf_already_capped,
     }
     train_data = val_data = None
     if stage0_cache_p.exists():
@@ -2306,9 +2411,9 @@ def run_v15_pipeline(args: argparse.Namespace) -> int:
 
     if train_data is None or val_data is None:
         cap_bs = 2
-        print(f"[V15 Stage 0] Caching 60L teacher states & Top-64 logits (train={train_ids.shape[0]}, val={val_ids.shape[0]}, bs={cap_bs}, chunked_w4={patched_w4})...", flush=True)
-        train_data = collect_v15_teacher_cache(hf_model, train_ids, layers, softcap, anchor_layers, topk=64, batch_size=cap_bs, device=device)
-        val_data = collect_v15_teacher_cache(hf_model, val_ids, layers, softcap, anchor_layers, topk=64, batch_size=cap_bs, device=device)
+        print(f"[V15 Stage 0] Caching 60L teacher states & Top-64 logits (train={train_ids.shape[0]}, val={val_ids.shape[0]}, bs={cap_bs}, chunked_w4={patched_w4}, capped={hf_already_capped})...", flush=True)
+        train_data = collect_v15_teacher_cache(hf_model, train_ids, layers, softcap, anchor_layers, topk=64, batch_size=cap_bs, device=device, already_softcapped=hf_already_capped)
+        val_data = collect_v15_teacher_cache(hf_model, val_ids, layers, softcap, anchor_layers, topk=64, batch_size=cap_bs, device=device, already_softcapped=hf_already_capped)
         tmp_cache_p = out_dir / ".v15_stage0_cache.pt.tmp"
         torch.save({"sig": cache_sig, "train_data": train_data, "val_data": val_data}, tmp_cache_p)
         os.replace(tmp_cache_p, stage0_cache_p)
@@ -2457,8 +2562,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--seq-len", type=int, default=256)
     ap.add_argument("--lora-rank", type=int, default=128)
     ap.add_argument("--lora-steps", type=int, default=1800)
-    ap.add_argument("--sparse-tail-steps", type=int, default=350)
-    ap.add_argument("--lora-lr", type=float, default=2.5e-4)
+    ap.add_argument("--sparse-tail-steps", type=int, default=0)
+    ap.add_argument("--lora-lr", type=float, default=2.0e-4)
     ap.add_argument("--qat-steps", type=int, default=300)
     ap.add_argument("--ee-steps", type=int, default=600)
     ap.add_argument("--batch-seqs", type=int, default=4)
