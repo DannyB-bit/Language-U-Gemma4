@@ -4300,6 +4300,14 @@ fn detect_absent_t16c_layer_flags<V>(mats: &HashMap<String, V>, n_layers: usize)
         .collect()
 }
 
+/// Exact VA Mirror hits (`hamming_dist == 0`) require `min_support`; approximate hits
+/// (`hamming_dist > 0`) require at least `2` confirmations to prevent single-observation collisions.
+#[inline]
+fn va_mirror_hit_supported(hamming_dist: u32, support: u8, min_support: u8) -> bool {
+    let req = if hamming_dist == 0 { min_support } else { min_support.max(2) };
+    support >= req
+}
+
 fn load_runtime_31b_t16c(
     t16c_path: &Path,
     fallback_model: Option<&Path>,
@@ -7118,7 +7126,7 @@ fn run() -> Result<(), String> {
 
                     let hit_opt = arena
                         .query(1, c8, va_mirror_max_hamming)
-                        .filter(|h| h.support >= va_mirror_min_support && va_spec_codes.len() < va_mirror_max_streak);
+                        .filter(|h| va_mirror_hit_supported(h.hamming_dist, h.support, va_mirror_min_support) && va_spec_codes.len() < va_mirror_max_streak);
                     if let Some(hit) = hit_opt {
                         va_spec_hits += 1;
                         pending = Some(hit.out_tok);
@@ -7933,7 +7941,7 @@ fn run() -> Result<(), String> {
 
             let hit_opt = arena
                 .query(1, c8, va_mirror_max_hamming)
-                .filter(|h| h.support >= va_mirror_min_support && (pos_l - upper_pos) < va_mirror_max_streak);
+                .filter(|h| va_mirror_hit_supported(h.hamming_dist, h.support, va_mirror_min_support) && (pos_l - upper_pos) < va_mirror_max_streak);
             if let Some(hit) = hit_opt {
                 mirror_hits += 1;
                 cur_tok = hit.out_tok;
@@ -7964,7 +7972,7 @@ fn run() -> Result<(), String> {
 
                 let hit29_opt = arena
                     .query(2, c29, va_mirror_max_hamming)
-                    .filter(|h| h.support >= va_mirror_min_support && (mid_pos - upper_pos) < va_mirror_max_streak);
+                    .filter(|h| va_mirror_hit_supported(h.hamming_dist, h.support, va_mirror_min_support) && (mid_pos - upper_pos) < va_mirror_max_streak);
                 if let Some(hit29) = hit29_opt {
                     l29_hits += 1;
                     cur_tok = hit29.out_tok;
@@ -9067,5 +9075,16 @@ mod tests {
         assert_eq!(bypass.len(), 60);
         let active: Vec<usize> = (0..60).filter(|&l| !bypass[l]).collect();
         assert_eq!(active, core16);
+    }
+
+    #[test]
+    fn va_mirror_approximate_hits_require_support_at_least_two() {
+        assert!(va_mirror_hit_supported(0, 1, 1));
+        assert!(!va_mirror_hit_supported(1, 1, 1));
+        assert!(!va_mirror_hit_supported(2, 1, 1));
+        assert!(va_mirror_hit_supported(2, 2, 1));
+        assert!(!va_mirror_hit_supported(0, 1, 2));
+        assert!(va_mirror_hit_supported(0, 2, 2));
+        assert!(va_mirror_hit_supported(2, 3, 2));
     }
 }
