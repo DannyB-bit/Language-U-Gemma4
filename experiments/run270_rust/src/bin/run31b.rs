@@ -125,6 +125,125 @@ fn round_bf16_f32(v: f32) -> f32 {
     f32::from_bits(r)
 }
 
+#[derive(Clone, Debug)]
+struct EarlyExitL29Head {
+    d: usize,
+    rank: usize,
+    norm_w: Vec<f32>,
+    down_bf16: Vec<u16>,
+    up_bf16: Vec<u16>,
+    gate_ln_w: Vec<f32>,
+    gate_ln_b: Vec<f32>,
+    gate_proj_w: Vec<f32>,
+    gate_proj_b: f32,
+    gate_temp: f32,
+}
+
+impl EarlyExitL29Head {
+    fn load(path: &Path, expected_d: usize) -> Result<Self, String> {
+        let sf = SafeTensors::open(path)?;
+        let norm_w = sf.read_tensor_f32("norm.weight")?;
+        if norm_w.len() != expected_d {
+            return Err(format!("early_exit norm.weight len {} != {expected_d}", norm_w.len()));
+        }
+        let dm = sf
+            .tensors
+            .get("adapter.down.weight")
+            .ok_or_else(|| format!("{}: missing adapter.down.weight", path.display()))?;
+        if dm.shape.len() != 2 || dm.shape[1] != expected_d || dm.shape[0] == 0 {
+            return Err(format!("early_exit adapter.down.weight bad shape {:?}", dm.shape));
+        }
+        let rank = dm.shape[0];
+        let um = sf
+            .tensors
+            .get("adapter.up.weight")
+            .ok_or_else(|| format!("{}: missing adapter.up.weight", path.display()))?;
+        if um.shape != [expected_d, rank] {
+            return Err(format!("early_exit adapter.up.weight shape {:?} != [{expected_d}, {rank}]", um.shape));
+        }
+        let down_bf16 = sf.read_tensor_bf16_u16("adapter.down.weight")?;
+        let up_bf16 = sf.read_tensor_bf16_u16("adapter.up.weight")?;
+        let gate_ln_w = sf.read_tensor_f32("gate.norm.weight")?;
+        let gate_ln_b = sf.read_tensor_f32("gate.norm.bias")?;
+        let gate_proj_w = sf.read_tensor_f32("gate.proj.weight")?;
+        let gate_proj_b_v = sf.read_tensor_f32("gate.proj.bias")?;
+        let gate_lt_v = sf.read_tensor_f32("gate.log_temp")?;
+        if gate_ln_w.len() != expected_d || gate_ln_b.len() != expected_d || gate_proj_w.len() != expected_d {
+            return Err("early_exit gate tensor len mismatch".into());
+        }
+        if gate_proj_b_v.len() != 1 || gate_lt_v.len() != 1 {
+            return Err("early_exit gate scalar len != 1".into());
+        }
+        let gate_temp = gate_lt_v[0].clamp(-2.0, 2.0).exp();
+        Ok(Self {
+            d: expected_d,
+            rank,
+            norm_w,
+            down_bf16,
+            up_bf16,
+            gate_ln_w,
+            gate_ln_b,
+            gate_proj_w,
+            gate_proj_b: gate_proj_b_v[0],
+            gate_temp,
+        })
+    }
+
+    fn gate_prob(&self, h29: &[f32]) -> f32 {
+        if h29.len() != self.d {
+            return 0.0;
+        }
+        let n = self.d as f64;
+        let mean = h29.iter().map(|&v| v as f64).sum::<f64>() / n;
+        let var = h29.iter().map(|&v| { let dx = v as f64 - mean; dx * dx }).sum::<f64>() / n;
+        let inv = (1.0 / (var + 1e-5).sqrt()) as f32;
+        let mean_f = mean as f32;
+        let mut z = self.gate_proj_b;
+        for j in 0..self.d {
+            let ln_v = (h29[j] - mean_f) * inv * self.gate_ln_w[j] + self.gate_ln_b[j];
+            z += ln_v * self.gate_proj_w[j];
+        }
+        let scaled = (z / self.gate_temp).clamp(-30.0, 30.0);
+        1.0 / (1.0 + (-scaled).exp())
+    }
+
+    fn align_hidden(&self, h29: &[f32]) -> Result<Vec<f32>, String> {
+        if h29.len() != self.d {
+            return Err(format!("early_exit align_hidden len {} != {}", h29.len(), self.d));
+        }
+        let mut sq = 0.0f64;
+        for &v in h29 {
+            sq += (v as f64) * (v as f64);
+        }
+        let inv = (1.0 / ((sq / self.d as f64) + 1e-6).sqrt()) as f32;
+        let mut h_n = vec![0.0f32; self.d];
+        for j in 0..self.d {
+            h_n[j] = h29[j] * inv * self.norm_w[j];
+        }
+        let mut mid = vec![0.0f32; self.rank];
+        for r in 0..self.rank {
+            let row = &self.down_bf16[r * self.d..(r + 1) * self.d];
+            let mut acc = 0.0f32;
+            for j in 0..self.d {
+                acc += h_n[j] * bf16_to_f32(row[j]);
+            }
+            // GELU matching PyTorch nn.functional.gelu
+            let g = 0.5 * acc * (1.0 + (0.797_884_56f32 * (acc + 0.044_715f32 * acc * acc * acc)).tanh());
+            mid[r] = g;
+        }
+        let mut out = h_n;
+        for j in 0..self.d {
+            let row = &self.up_bf16[j * self.rank..(j + 1) * self.rank];
+            let mut acc = 0.0f32;
+            for r in 0..self.rank {
+                acc += mid[r] * bf16_to_f32(row[r]);
+            }
+            out[j] += acc;
+        }
+        Ok(out)
+    }
+}
+
 struct QatProj {
     d_out: usize,
     d_in: usize,
@@ -4172,9 +4291,19 @@ fn load_runtime_31b(
     ))
 }
 
+fn detect_absent_t16c_layer_flags<V>(mats: &HashMap<String, V>, n_layers: usize) -> Vec<bool> {
+    (0..n_layers)
+        .map(|l| {
+            !mats.contains_key(&format!("model.language_model.layers.{l}.self_attn.q_proj.weight"))
+                && !mats.contains_key(&format!("model.layers.{l}.self_attn.q_proj.weight"))
+        })
+        .collect()
+}
+
 fn load_runtime_31b_t16c(
     t16c_path: &Path,
     fallback_model: Option<&Path>,
+    embed_t16c: Option<&Path>,
     native_lib: Option<&Path>,
     disable_native: bool,
     cfg: Gemma4Cfg,
@@ -4192,6 +4321,17 @@ fn load_runtime_31b_t16c(
         None => None,
     };
 
+    let auto_bypass = detect_absent_t16c_layer_flags(&t16c.mats, cfg.n_layers);
+    let n_absent = auto_bypass.iter().filter(|&&b| b).count();
+    if n_absent > 0 {
+        let active_layers: Vec<usize> = (0..cfg.n_layers).filter(|&l| !auto_bypass[l]).collect();
+        eprintln!(
+            "[run31b] sparse T16C auto-bypassed {n_absent}/{} absent layers; active={} layers={active_layers:?}",
+            cfg.n_layers,
+            active_layers.len()
+        );
+    }
+
     let mut scalars = Vec::with_capacity(cfg.n_layers);
     for l in 0..cfg.n_layers {
         let sk = format!("model.language_model.layers.{l}.layer_scalar");
@@ -4207,11 +4347,12 @@ fn load_runtime_31b_t16c(
                 return Err(format!("invalid scalar {sk}: {v:?}"));
             }
             scalars.push(v[0]);
+        } else if auto_bypass[l] {
+            scalars.push(1.0f32);
         } else {
             return Err(format!("T16C missing {sk} and no --model fallback"));
         }
     }
-    let norm_bytes: usize = t16c.norms.values().map(|v| v.len() * 4).sum();
 
     let (embed, embed_bytes) = if let Some(mat) = t16c
         .mats
@@ -4245,9 +4386,36 @@ fn load_runtime_31b_t16c(
                 (Embed31B::Packed(pm), nb)
             }
         }
+    } else if let Some(ep) = embed_t16c {
+        let donor_policy = T16CLoadPolicy {
+            defer_vision_fault: true,
+            cold_mlp_layers: HashSet::new(),
+            active_layer_range: None,
+            skip_embed_tokens: false,
+            parked_layers: (0..cfg.n_layers).collect(),
+        };
+        let mut donor = run270_rust::t16c::T16CModel::load_with_policy(ep, None, true, &donor_policy)?;
+        let mat = donor
+            .mats
+            .remove("model.language_model.embed_tokens.weight")
+            .or_else(|| donor.mats.remove("model.embed_tokens.weight"))
+            .ok_or_else(|| format!("--embed-t16c {} missing embed_tokens.weight", ep.display()))?;
+        for (nk, nv) in donor.norms {
+            if !nk.contains(".layers.") {
+                t16c.norms.entry(nk).or_insert(nv);
+            }
+        }
+        let nb = mat.resident_bytes();
+        eprintln!(
+            "[run31b] borrowed embed_tokens ({:.2} MiB) from --embed-t16c {} (0 body layers loaded)",
+            nb as f64 / (1024.0 * 1024.0),
+            ep.display()
+        );
+        (Embed31B::T16C { mat, native: native_t16c.clone() }, nb)
     } else {
-        return Err("T16C missing model.language_model.embed_tokens.weight and no --model fallback".into());
+        return Err("T16C missing model.language_model.embed_tokens.weight and no --model or --embed-t16c fallback".into());
     };
+    let norm_bytes: usize = t16c.norms.values().map(|v| v.len() * 4).sum();
 
     let mut hybrid_pinned = HashMap::new();
     let mut hybrid_bytes = 0usize;
@@ -4304,7 +4472,6 @@ fn load_runtime_31b_t16c(
     );
 
     let loc_range = t16c_policy.active_layer_range.unwrap_or((0, cfg.n_layers));
-    let n_layers_init = cfg.n_layers;
     let kv = (0..cfg.n_layers).map(|_| LayerKv { k: Vec::new(), v: Vec::new() }).collect();
     let glyph_kv = init_glyph_kv(&cfg, kv_quant, kv_lod_caps)?;
     Ok((
@@ -4376,7 +4543,7 @@ fn load_runtime_31b_t16c(
             vision,
             local_layer_range: loc_range,
             cluster_workers: Vec::new(),
-            bypass_layers: vec![false; n_layers_init],
+            bypass_layers: auto_bypass,
             cca_layer_policies: None,
             cca_sparse_active: false,
             threads,
@@ -4977,6 +5144,23 @@ fn run() -> Result<(), String> {
         }
         None => 1,
     };
+    let early_exit_l29_arg = get("--early-exit-l29");
+    let early_exit_tau: f32 = match get("--early-exit-tau") {
+        Some(s) => {
+            let v: f32 = s.parse().map_err(|_| format!("invalid --early-exit-tau '{s}'"))?;
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(format!("--early-exit-tau must be in [0.0, 1.0], got {v}"));
+            }
+            v
+        }
+        None => 0.70,
+    };
+    let audio_bridge_arg = get("--audio-bridge");
+    let audio_wav_arg = get("--audio-wav");
+    if audio_wav_arg.is_some() && audio_bridge_arg.is_none() {
+        return Err("--audio-wav requires --audio-bridge <e4b_audio_bridge.safetensors>".into());
+    }
+    let embed_t16c_arg = get("--embed-t16c");
     let server_stdin = args.iter().any(|a| a == "--server-stdin");
     let va_meaning_cache_depth: Option<usize> = match get("--va-meaning-cache") {
         Some(s) => Some(s.parse().map_err(|_| format!("invalid --va-meaning-cache '{s}'"))?),
@@ -5251,6 +5435,7 @@ fn run() -> Result<(), String> {
         load_runtime_31b_t16c(
             Path::new(tp),
             model.as_deref().map(Path::new),
+            embed_t16c_arg.as_deref().map(Path::new),
             so_arg.as_deref().map(Path::new),
             disable_native,
             cfg,
@@ -6358,6 +6543,18 @@ fn run() -> Result<(), String> {
         }
     }
 
+    let early_exit_l29: Option<EarlyExitL29Head> = match early_exit_l29_arg.as_deref() {
+        Some(ep) => {
+            let ee = EarlyExitL29Head::load(Path::new(ep), rt.cfg.d)?;
+            eprintln!(
+                "[run31b] loaded EarlyExitL29Head {}: dim={} rank={} temp={:.4} tau={early_exit_tau:.3}",
+                ep, ee.d, ee.rank, ee.gate_temp
+            );
+            Some(ee)
+        }
+        None => None,
+    };
+
     let mut va_mirror_state: Option<(MirrorProjector, VaMirrorArena)> = if va_mirror_cascade {
         let proj = MirrorProjector::new(rt.cfg.d);
         let mut arena = VaMirrorArena::reserve_default()?;
@@ -6476,35 +6673,79 @@ fn run() -> Result<(), String> {
                 .map_err(|_| format!("invalid MAX_TOKENS '{mt_s}'"))?;
             line_body = after_mt;
         }
-        let (cur_prompt_text, cur_vision_override): (String, Option<(usize, Vec<f32>)>) =
-            if let Some(rest) = line_body.strip_prefix("IMAGE:") {
-                let (img_path_s, p_txt) = rest
-                    .split_once('|')
-                    .ok_or_else(|| format!("invalid IMAGE:<path>|<prompt> line: {raw_line}"))?;
-                let img = run270_rust::vision::load_rgb_image(Path::new(img_path_s.trim()))?;
-                let vw = rt.vision.as_ref().ok_or("IMAGE: batch line requires .t16c with vision weights")?;
-                let warmed = if keep_vision_resident { 0 } else { vw.warm_pages() };
-                let t_vis = std::time::Instant::now();
-                let (n_soft, soft) = vw.encode_image(
-                    &img,
-                    rt.native_t16c.as_deref(),
-                    rt.c8d_bank.as_ref(),
-                    rt.threads,
-                )?;
-                let evicted = if keep_vision_resident { 0 } else { vw.evict_pages() };
-                eprintln!(
-                    "[run31b] batch vision encoded {} ({}x{}) -> n_soft={n_soft} in {:.2}s warmed={warmed} evicted={evicted} vm={:?}",
-                    img_path_s.trim(),
-                    img.width,
-                    img.height,
-                    t_vis.elapsed().as_secs_f64(),
-                    proc_status_kb()
-                );
-                (p_txt.trim().to_string(), Some((n_soft, soft)))
-            } else {
-                (line_body.to_string(), None)
-            };
+        let (cur_prompt_text, cur_vision_override, cur_audio_override): (
+            String,
+            Option<(usize, Vec<f32>)>,
+            Option<(usize, Vec<f32>)>,
+        ) = if let Some(rest) = line_body.strip_prefix("IMAGE:") {
+            let (img_path_s, p_txt) = rest
+                .split_once('|')
+                .ok_or_else(|| format!("invalid IMAGE:<path>|<prompt> line: {raw_line}"))?;
+            let img = run270_rust::vision::load_rgb_image(Path::new(img_path_s.trim()))?;
+            let vw = rt.vision.as_ref().ok_or("IMAGE: batch line requires .t16c with vision weights")?;
+            let warmed = if keep_vision_resident { 0 } else { vw.warm_pages() };
+            let t_vis = std::time::Instant::now();
+            let (n_soft, soft) = vw.encode_image(
+                &img,
+                rt.native_t16c.as_deref(),
+                rt.c8d_bank.as_ref(),
+                rt.threads,
+            )?;
+            let evicted = if keep_vision_resident { 0 } else { vw.evict_pages() };
+            eprintln!(
+                "[run31b] batch vision encoded {} ({}x{}) -> n_soft={n_soft} in {:.2}s warmed={warmed} evicted={evicted} vm={:?}",
+                img_path_s.trim(),
+                img.width,
+                img.height,
+                t_vis.elapsed().as_secs_f64(),
+                proc_status_kb()
+            );
+            (p_txt.trim().to_string(), Some((n_soft, soft)), None)
+        } else if let Some(rest) = line_body.strip_prefix("AUDIO:") {
+            let (wav_path_s, p_txt) = rest
+                .split_once('|')
+                .ok_or_else(|| format!("invalid AUDIO:<wav>|<prompt> line: {raw_line}"))?;
+            let ab_path = audio_bridge_arg
+                .as_deref()
+                .ok_or("AUDIO:<wav>|<prompt> requires --audio-bridge <safetensors>")?;
+            let (n_aud, aud_soft, st) = run270_rust::audio::E4BAudioBridge::encode_wav_to_31b_soft_tokens(
+                Path::new(ab_path),
+                Path::new(wav_path_s.trim()),
+                rt.cfg.d,
+            )?;
+            println!(
+                "AUDIO31B wav={} samples={} mel_frames={} soft_tokens={} layers={} rms={:.4} encode_s={:.2}",
+                wav_path_s.trim(),
+                st.n_samples,
+                st.n_mel_frames,
+                st.n_soft_tokens,
+                st.n_layers_run,
+                st.rms,
+                st.encode_s,
+            );
+            (p_txt.trim().to_string(), None, Some((n_aud, aud_soft)))
+        } else if let (Some(ref ab_path), Some(ref wav_path)) = (&audio_bridge_arg, &audio_wav_arg) {
+            let (n_aud, aud_soft, st) = run270_rust::audio::E4BAudioBridge::encode_wav_to_31b_soft_tokens(
+                Path::new(ab_path),
+                Path::new(wav_path),
+                rt.cfg.d,
+            )?;
+            println!(
+                "AUDIO31B wav={} samples={} mel_frames={} soft_tokens={} layers={} rms={:.4} encode_s={:.2}",
+                wav_path,
+                st.n_samples,
+                st.n_mel_frames,
+                st.n_soft_tokens,
+                st.n_layers_run,
+                st.rms,
+                st.encode_s,
+            );
+            (line_body.to_string(), None, Some((n_aud, aud_soft)))
+        } else {
+            (line_body.to_string(), None, None)
+        };
         let active_vision: Option<&(usize, Vec<f32>)> = cur_vision_override.as_ref().or(vision_soft.as_ref());
+        let active_audio: Option<&(usize, Vec<f32>)> = cur_audio_override.as_ref();
         if is_multi_prompt {
             let disp_total = if server_stdin { "stdin".to_string() } else { batch_total.to_string() };
             println!("=== BATCH_PROMPT {}/{} prompt={cur_prompt_text:?} ===", prompt_idx + 1, disp_total);
@@ -6534,6 +6775,15 @@ fn run() -> Result<(), String> {
                     let tail = format!("{cur_prompt_text}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
                     v_ids.extend(tk.encode(&tail, false));
                     v_ids
+                } else if let Some((n_aud, _)) = active_audio {
+                    let mut a_ids = Vec::new();
+                    a_ids.extend(tk.encode("<|turn>user\n", true));
+                    a_ids.push(run270_rust::audio::GEMMA4_BOA_TOKEN_ID);
+                    a_ids.resize(a_ids.len() + *n_aud, run270_rust::audio::GEMMA4_AUDIO_TOKEN_ID);
+                    a_ids.push(run270_rust::audio::GEMMA4_EOA_TOKEN_ID);
+                    let tail = format!("{cur_prompt_text}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+                    a_ids.extend(tk.encode(&tail, false));
+                    a_ids
                 } else {
                     let prompt = if raw_prompt {
                         cur_prompt_text.clone()
@@ -6588,6 +6838,24 @@ fn run() -> Result<(), String> {
         }
         if s_idx != n_soft {
             return Err(format!("Expected {n_soft} image placeholder slots, filled {s_idx}"));
+        }
+    }
+    if let Some((n_aud, aud_emb)) = active_audio {
+        let n_aud = *n_aud;
+        let d_h = rt.cfg.d;
+        let mut a_idx = 0usize;
+        for (t_idx, &tid) in ids.iter().enumerate() {
+            if tid == run270_rust::audio::GEMMA4_AUDIO_TOKEN_ID {
+                if a_idx >= n_aud {
+                    return Err("More AUDIO_TOKEN_ID placeholders than encoded audio soft tokens".into());
+                }
+                prefill_states[t_idx * d_h..(t_idx + 1) * d_h]
+                    .copy_from_slice(&aud_emb[a_idx * d_h..(a_idx + 1) * d_h]);
+                a_idx += 1;
+            }
+        }
+        if a_idx != n_aud {
+            return Err(format!("Expected {n_aud} audio placeholder slots, filled {a_idx}"));
         }
     }
     let vis_kv_ends = compute_vision_kv_ends(&ids);
@@ -7631,7 +7899,7 @@ fn run() -> Result<(), String> {
     } else if let Some((ref proj, ref mut arena)) = va_mirror_state {
         let d_h = rt.cfg.d;
         let n_layers_tot = rt.cfg.n_layers;
-        let use_l29 = va_mirror_l29 && n_layers_tot > 30;
+        let use_l29 = (va_mirror_l29 || early_exit_l29.is_some()) && n_layers_tot > 30;
         let mut logits = prefill_logits;
         let mut cur_tok = argmax_f32(&logits);
         let mut pending_l8_states: Vec<f32> = Vec::new();
@@ -7644,6 +7912,10 @@ fn run() -> Result<(), String> {
         let mut mirror_misses = 0usize;
         let mut l29_hits = 0usize;
         let mut l29_misses = 0usize;
+        let mut ee_exits = 0usize;
+        let mut ee_full = 0usize;
+        let mut ee_prob_sum = 0.0f64;
+        let mut ee_prob_cnt = 0usize;
         for step in 0..cur_max_tokens {
             generated.push(cur_tok);
             let tok_txt = tk.decode(&[cur_tok]);
@@ -7687,8 +7959,7 @@ fn run() -> Result<(), String> {
                     30,
                 )?;
                 mid_pos += k_mid;
-                let last_h30 = &h30_batch[(k_mid - 1) * d_h..k_mid * d_h];
-                let c29 = proj.encode_state(last_h30)?;
+                let c29 = proj.encode_state(&h30_batch[(k_mid - 1) * d_h..k_mid * d_h])?;
                 pending_l30_states.extend_from_slice(&h30_batch);
 
                 let hit29_opt = arena
@@ -7706,55 +7977,82 @@ fn run() -> Result<(), String> {
                         td.elapsed().as_secs_f64()
                     );
                 } else {
-                    l29_misses += 1;
-                    mirror_misses += 1;
-                    let k_top = mid_pos - upper_pos;
-                    assert_eq!(pending_l30_states.len(), k_top * d_h);
-                    let pend_top = std::mem::take(&mut pending_l30_states);
-                    let h_top = rt.forward_batch_with_embeds_layers_raw(
-                        pend_top,
-                        k_top,
-                        upper_pos,
-                        false,
-                        None,
-                        None,
-                        30,
-                        n_layers_tot,
-                    )?;
-                    upper_pos += k_top;
-                    let last_h_top = &h_top[(k_top - 1) * d_h..k_top * d_h];
-                    let h_norm = rt.finalize_hidden_states(last_h_top, 1, n_layers_tot, false)?;
-                    logits = rt.compute_logits(&h_norm)?;
-                    if let Some(ref mut gate) = tri_gate {
-                        let _ = evaluate_tri_modal_step(
-                            step + 1,
-                            &h_norm,
-                            &mut logits,
-                            true,
-                            lmhead_cs_sieve,
-                            cs_skip_thresh,
-                            c8d_cold_va,
-                            &mut rt,
-                            gate,
-                            tri_modal_gate,
-                        )?;
-                    }
-                    apply_degeneracy_guard(&mut logits, &ids, &generated);
-                    cur_tok = argmax_f32(&logits);
-                    if let Ok(oe) = rt.embed_token_ro(cur_tok) {
-                        if let Ok(oc) = proj.encode_state(&oe) {
-                            if let Some(&last_c8) = pending_l8_codes.last() {
-                                arena.insert(1, last_c8, cur_tok, oc.sig24);
-                            }
-                            arena.insert(2, c29, cur_tok, oc.sig24);
+                    let ee_taken = if let Some(ref ee) = early_exit_l29 {
+                        let last_h30 = &pending_l30_states[(mid_pos - upper_pos - 1) * d_h..(mid_pos - upper_pos) * d_h];
+                        let gp = ee.gate_prob(last_h30);
+                        ee_prob_sum += gp as f64;
+                        ee_prob_cnt += 1;
+                        if gp >= early_exit_tau && (mid_pos - upper_pos) < va_mirror_max_streak {
+                            let h_aligned = ee.align_hidden(last_h30)?;
+                            logits = rt.compute_logits(&h_aligned)?;
+                            apply_degeneracy_guard(&mut logits, &ids, &generated);
+                            cur_tok = argmax_f32(&logits);
+                            pending_l8_codes.clear();
+                            ee_exits += 1;
+                            eprintln!(
+                                "[run31b] early_exit_l29 step {step} EXIT p={gp:.3} >= tau={early_exit_tau:.3} streak={} in {:.3}s",
+                                mid_pos - upper_pos,
+                                td.elapsed().as_secs_f64()
+                            );
+                            true
+                        } else {
+                            ee_full += 1;
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if !ee_taken {
+                        l29_misses += 1;
+                        mirror_misses += 1;
+                        let k_top = mid_pos - upper_pos;
+                        assert_eq!(pending_l30_states.len(), k_top * d_h);
+                        let pend_top = std::mem::take(&mut pending_l30_states);
+                        let h_top = rt.forward_batch_with_embeds_layers_raw(
+                            pend_top,
+                            k_top,
+                            upper_pos,
+                            false,
+                            None,
+                            None,
+                            30,
+                            n_layers_tot,
+                        )?;
+                        upper_pos += k_top;
+                        let last_h_top = &h_top[(k_top - 1) * d_h..k_top * d_h];
+                        let h_norm = rt.finalize_hidden_states(last_h_top, 1, n_layers_tot, false)?;
+                        logits = rt.compute_logits(&h_norm)?;
+                        if let Some(ref mut gate) = tri_gate {
+                            let _ = evaluate_tri_modal_step(
+                                step + 1,
+                                &h_norm,
+                                &mut logits,
+                                true,
+                                lmhead_cs_sieve,
+                                cs_skip_thresh,
+                                c8d_cold_va,
+                                &mut rt,
+                                gate,
+                                tri_modal_gate,
+                            )?;
+                        }
+                        apply_degeneracy_guard(&mut logits, &ids, &generated);
+                        cur_tok = argmax_f32(&logits);
+                        if let Ok(oe) = rt.embed_token_ro(cur_tok) {
+                            if let Ok(oc) = proj.encode_state(&oe) {
+                                if let Some(&last_c8) = pending_l8_codes.last() {
+                                    arena.insert(1, last_c8, cur_tok, oc.sig24);
+                                }
+                                arena.insert(2, c29, cur_tok, oc.sig24);
+                            }
+                        }
+                        pending_l8_codes.clear();
+                        eprintln!(
+                            "[run31b] va_mirror_l29 step {step} MISS (flush k_mid={k_mid} k_top={k_top}) in {:.2}s vm={:?}",
+                            td.elapsed().as_secs_f64(),
+                            proc_status_kb()
+                        );
                     }
-                    pending_l8_codes.clear();
-                    eprintln!(
-                        "[run31b] va_mirror_l29 step {step} MISS (flush k_mid={k_mid} k_top={k_top}) in {:.2}s vm={:?}",
-                        td.elapsed().as_secs_f64(),
-                        proc_status_kb()
-                    );
                 }
             } else {
                 mirror_misses += 1;
@@ -7813,6 +8111,88 @@ fn run() -> Result<(), String> {
             "VAMIRROR31B hits={mirror_hits} l29_hits={l29_hits} misses={mirror_misses} l29_misses={l29_misses} hit_rate={hit_rate:.3} faulted_kb={} writes={} max_hamming={va_mirror_max_hamming} max_streak={va_mirror_max_streak}",
             arena.faulted_ram_kb(),
             arena.total_writes,
+        );
+        if early_exit_l29.is_some() {
+            let ee_tot = ee_exits + ee_full;
+            let ee_rate = if ee_tot > 0 { ee_exits as f64 / ee_tot as f64 } else { 0.0 };
+            let avg_gp = if ee_prob_cnt > 0 { ee_prob_sum / ee_prob_cnt as f64 } else { 0.0 };
+            println!(
+                "EARLYEXIT31B exits={ee_exits} full={ee_full} exit_rate={ee_rate:.3} avg_gate_p={avg_gp:.3} tau={early_exit_tau:.3}"
+            );
+        }
+    } else if let Some(ref ee) = early_exit_l29 {
+        let d_h = rt.cfg.d;
+        let n_layers_tot = rt.cfg.n_layers;
+        let exit_lim = 30.min(n_layers_tot);
+        let mut logits = prefill_logits;
+        let mut cur_tok = argmax_f32(&logits);
+        let mut pending_l30_states: Vec<f32> = Vec::new();
+        let mut upper_pos = ids.len();
+        let mut pos_l = ids.len();
+        let mut ee_exits = 0usize;
+        let mut ee_full = 0usize;
+        let mut ee_prob_sum = 0.0f64;
+        let mut ee_prob_cnt = 0usize;
+        for step in 0..cur_max_tokens {
+            generated.push(cur_tok);
+            let tok_txt = tk.decode(&[cur_tok]);
+            println!("[STEP {step}] id={cur_tok} text={tok_txt:?}");
+            if eos.contains(&cur_tok) || step + 1 >= cur_max_tokens {
+                break;
+            }
+            let td = std::time::Instant::now();
+            let step_e = rt.embed_batch(&[cur_tok])?;
+            let h30 = rt.forward_batch_with_embeds_layers_raw(step_e, 1, pos_l, false, None, None, 0, exit_lim)?;
+            pos_l += 1;
+            pending_l30_states.extend_from_slice(&h30);
+
+            let gp = ee.gate_prob(&h30);
+            ee_prob_sum += gp as f64;
+            ee_prob_cnt += 1;
+            if n_layers_tot > exit_lim && gp >= early_exit_tau && (pos_l - upper_pos) < va_mirror_max_streak {
+                let h_aligned = ee.align_hidden(&h30)?;
+                logits = rt.compute_logits(&h_aligned)?;
+                apply_degeneracy_guard(&mut logits, &ids, &generated);
+                cur_tok = argmax_f32(&logits);
+                ee_exits += 1;
+                eprintln!(
+                    "[run31b] early_exit_l29 step {step} EXIT p={gp:.3} >= tau={early_exit_tau:.3} streak={} in {:.3}s",
+                    pos_l - upper_pos,
+                    td.elapsed().as_secs_f64()
+                );
+            } else {
+                ee_full += 1;
+                let k_top = pos_l - upper_pos;
+                assert_eq!(pending_l30_states.len(), k_top * d_h);
+                let pend_top = std::mem::take(&mut pending_l30_states);
+                let h_top = rt.forward_batch_with_embeds_layers_raw(
+                    pend_top,
+                    k_top,
+                    upper_pos,
+                    false,
+                    None,
+                    None,
+                    exit_lim,
+                    n_layers_tot,
+                )?;
+                upper_pos += k_top;
+                let last_h_top = &h_top[(k_top - 1) * d_h..k_top * d_h];
+                let h_norm = rt.finalize_hidden_states(last_h_top, 1, n_layers_tot, false)?;
+                logits = rt.compute_logits(&h_norm)?;
+                apply_degeneracy_guard(&mut logits, &ids, &generated);
+                cur_tok = argmax_f32(&logits);
+                eprintln!(
+                    "[run31b] early_exit_l29 step {step} FULL p={gp:.3} (flush k_top={k_top}) in {:.2}s vm={:?}",
+                    td.elapsed().as_secs_f64(),
+                    proc_status_kb()
+                );
+            }
+        }
+        let ee_tot = ee_exits + ee_full;
+        let ee_rate = if ee_tot > 0 { ee_exits as f64 / ee_tot as f64 } else { 0.0 };
+        let avg_gp = if ee_prob_cnt > 0 { ee_prob_sum / ee_prob_cnt as f64 } else { 0.0 };
+        println!(
+            "EARLYEXIT31B exits={ee_exits} full={ee_full} exit_rate={ee_rate:.3} avg_gate_p={avg_gp:.3} tau={early_exit_tau:.3}"
         );
     } else {
         let mut logits = prefill_logits;
@@ -8650,5 +9030,42 @@ mod tests {
         assert!(parse_server_config_prefix("CONFIG:unknown_key=1|hi").is_err());
         assert!(parse_server_config_prefix("CONFIG:mod_thresh=1.5|hi").is_err());
         assert!(parse_server_config_prefix("CONFIG:mlp_top_p=0.0|hi").is_err());
+    }
+
+    #[test]
+    fn early_exit_l29_head_gate_prob_and_alignment_finite_and_fail_closed() {
+        let head = EarlyExitL29Head {
+            d: 8,
+            rank: 4,
+            norm_w: vec![1.0; 8],
+            down_bf16: vec![run270_rust::codec::f32_to_bf16(0.25); 4 * 8],
+            up_bf16: vec![run270_rust::codec::f32_to_bf16(0.1); 8 * 4],
+            gate_ln_w: vec![1.0; 8],
+            gate_ln_b: vec![0.0; 8],
+            gate_proj_w: vec![0.5, -0.5, 0.25, -0.25, 0.5, -0.5, 0.25, -0.25],
+            gate_proj_b: 0.2,
+            gate_temp: 1.0,
+        };
+        let x: Vec<f32> = (0..8).map(|i| (i as f32 - 3.5) * 0.4).collect();
+        let p = head.gate_prob(&x);
+        assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+        let y = head.align_hidden(&x).expect("align ok");
+        assert_eq!(y.len(), 8);
+        assert!(y.iter().all(|v| v.is_finite()));
+        assert!(head.align_hidden(&[1.0, 2.0]).is_err());
+        assert!(EarlyExitL29Head::load(Path::new("nonexistent_ee_bundle_xyz.safetensors"), 8).is_err());
+    }
+
+    #[test]
+    fn sparse_absent_layers_detection_identifies_16_core_layers() {
+        let core16 = [20usize, 24, 26, 27, 28, 29, 32, 33, 36, 41, 43, 46, 48, 49, 55, 59];
+        let mut mats: HashMap<String, ()> = HashMap::new();
+        for &l in &core16 {
+            mats.insert(format!("model.language_model.layers.{l}.self_attn.q_proj.weight"), ());
+        }
+        let bypass = detect_absent_t16c_layer_flags(&mats, 60);
+        assert_eq!(bypass.len(), 60);
+        let active: Vec<usize> = (0..60).filter(|&l| !bypass[l]).collect();
+        assert_eq!(active, core16);
     }
 }

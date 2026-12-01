@@ -1,0 +1,63 @@
+[run31b] cfg d=5376 layers=60 ff=21504 heads=32/16 global_kv=4 hd=256/512 window=1024 softcap=Some(30.0) kv_quant=GlyphLod kv_lod=(4, 32, 192) keep_vis=false cold_mlps=0
+[run31b] weight_source=T16C native_ffi=/home/astronautshe/gemma4_verify/experiments/run270_rust/libneon_stream_accelerator.so mats=410 norms=586 body_bytes=5956828224 streamed_cold_bytes=0 vision_bytes=234449280 vision_deferred=true norm_bytes=5870000 embed_bytes=539492352 hybrid_qat=[] (0 B) kv_quant=GlyphLod
+[run31b] pre-router text-only vision evicted 233684992 B (vm=(Some(6390776), Some(6390776)))
+[run31b] loaded CorticalRouter /mnt/SHE-VAULT/gemma4_v10/gemma4_31b_v10_router.crtr: layers=60 rank=64 bsize=256 blocks=84 mod_gate=true (20.37 MB)
+[run31b] loaded HeadRouter /mnt/SHE-VAULT/gemma4_v10/gemma4_31b_v10_head_router.crtr: layers=60 rank=32 heads=32 top_p=0.800 shared=4 (9.93 MB)
+[run31b] enabled KV-Safe V7.0 MoD residual highway: thresh=0.150
+[run31b] configured Row-Major AND+VCNT activation bits = 6
+[run31b] enabled Gate-Guided Block-Sparse GeGLU MLP: top_p=0.700
+[run31b] enabled LM-head CS pruning: sieve_frac=0.050 norms_bytes=688128
+[run31b] loaded in 25.75s pinned_layers=60/60 pinned_bytes=5962698224 embed_bytes=539492352 vm=(Some(6726376), Some(6664956))
+[run31b] loaded EarlyExitL29Head /home/astronautshe/cognitive_singular/early_exit_l29_bundle.safetensors: dim=5376 rank=256 temp=0.9580 tau=0.500
+[run31b] VA Mirror Cascade active: va_reserved_gib=32.00 l29=true max_hamming=2 max_streak=8 min_support=1
+AUDIO31B wav=/tmp/test_tone_440hz.wav samples=8000 mel_frames=48 soft_tokens=12 layers=12 rms=3.3056 encode_s=21.43
+[run31b] prompt 33 tokens ids=[2, 105, 2364, 107, 256000, 258881, 258881, 258881, 258881, 258881, 258881, 258881, 258881, 258881, 258881, 258881, 258881, 258883, 82858, 506, 9855, 13650, 21485, 236761, 106, 107, 105, 4368, 107, 100, 45518, 107]
+[run31b] layer 00/60 done in 0.78s (pinned=true)
+[run31b] layer 05/60 done in 0.63s (pinned=true)
+[run31b] layer 14/60 done in 0.56s (pinned=true)
+[run31b] layer 29/60 done in 0.71s (pinned=true)
+[run31b] layer 44/60 done in 0.58s (pinned=true)
+[run31b] layer 59/60 done in 0.95s (pinned=true)
+[run31b] prefill done in 36.00s ssd_read_mb=0.0 vm=(Some(6726376), Some(6654004))
+PREFILL_TOP5 [236776:"A"(28.295), 818:"The"(26.857), 2267:"An"(26.768), 23994:"Audio"(23.656), 236777:"I"(22.328)]
+[STEP 0] id=236776 text="A"
+[run31b] early_exit_l29 step 0 EXIT p=0.701 >= tau=0.500 streak=1 in 0.787s
+[STEP 1] id=162004 text=" .+\"]),"
+[run31b] early_exit_l29 step 1 EXIT p=0.696 >= tau=0.500 streak=2 in 0.767s
+[STEP 2] id=65957 text=" চিদ\u{9be}"
+[run31b] early_exit_l29 step 2 EXIT p=0.808 >= tau=0.500 streak=3 in 0.784s
+[STEP 3] id=250556 text="𒈺"
+[run31b] early_exit_l29 step 3 EXIT p=0.760 >= tau=0.500 streak=4 in 0.792s
+[STEP 4] id=64630 text=" 加入层"
+[run31b] early_exit_l29 step 4 EXIT p=0.792 >= tau=0.500 streak=5 in 0.800s
+[STEP 5] id=250439 text="𒃡"
+[run31b] early_exit_l29 step 5 EXIT p=0.743 >= tau=0.500 streak=6 in 0.803s
+[STEP 6] id=250564 text="𒉒"
+[run31b] early_exit_l29 step 6 EXIT p=0.737 >= tau=0.500 streak=7 in 0.774s
+[STEP 7] id=251535 text="𒐆"
+[run31b] va_mirror_l29 step 7 MISS (flush k_mid=1 k_top=8) in 5.24s vm=(Some(6726376), Some(6664684))
+[STEP 8] id=222149 text="crtoken"
+[run31b] va_mirror_l29 step 8 HIT dist=0 support=1 streak=1 in 0.729s
+[STEP 9] id=222149 text="crtoken"
+[run31b] va_mirror_l29 step 9 HIT dist=2 support=1 streak=2 in 0.720s
+[STEP 10] id=222149 text="crtoken"
+[run31b] va_mirror_l29 step 10 HIT dist=1 support=1 streak=3 in 0.738s
+[STEP 11] id=222149 text="crtoken"
+[run31b] va_mirror_l29 step 11 HIT dist=1 support=1 streak=4 in 0.778s
+[STEP 12] id=222149 text="crtoken"
+[run31b] va_mirror_l29 step 12 HIT dist=2 support=1 streak=5 in 0.728s
+[STEP 13] id=222149 text="crtoken"
+[run31b] va_mirror_l29 step 13 HIT dist=2 support=1 streak=6 in 0.744s
+[STEP 14] id=222149 text="crtoken"
+[run31b] va_mirror_l29 step 14 HIT dist=2 support=1 streak=7 in 0.740s
+[STEP 15] id=222149 text="crtoken"
+VAMIRROR31B hits=0 l29_hits=7 misses=1 l29_misses=1 hit_rate=0.875 faulted_kb=32 writes=2 max_hamming=2 max_streak=8
+EARLYEXIT31B exits=7 full=1 exit_rate=0.875 avg_gate_p=0.746 tau=0.500
+GEN31B ids=[236776, 162004, 65957, 250556, 64630, 250439, 250564, 251535, 222149, 222149, 222149, 222149, 222149, 222149, 222149, 222149]
+GEN31B text="A .+\"]), চিদ\u{9be}𒈺 加入层𒃡𒉒𒐆crtokencrtokencrtokencrtokencrtokencrtokencrtokencrtoken"
+KV31B mode=GlyphLod raw_bytes=80199680 naive_bf16_bytes=40099840 compressed_bytes=64136960 glyph_tokens=0 mid_tokens=710 exact_tokens=1960 shrink=1.25x shrink_vs_bf16=0.63x
+MLP_SPARSE top_p=0.700 skipped_blks=12258624 total_blks=108303552 dram_saved_pct=11.3%
+CORTICAL_ROUTER gate_skipped_blks=10285 gate_total_blks=41244 gate_saved_pct=24.9%
+ATTN_SPARSE skipped_heads=14658 total_heads=78176 saved_pct=18.8%
+MOD31B thresh=0.150 skipped_layers=49 eligible_layers=380 skipped_pct=12.9%
+MEM31B pinned_bytes=5962698224 embed_bytes=539492352 ssd_read_bytes=0 cs_skipped_blocks=0 lmhead_cs_skipped_blocks=2709913 prefill_s=36.00 decode_s=15.92 vm_hwm_kb=Some(6726376) vm_rss_kb=Some(6664684)

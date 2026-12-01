@@ -1,5 +1,6 @@
 pub mod alu;
 pub mod assistant;
+pub mod audio;
 pub mod byte_head;
 pub mod cca_bridge;
 pub mod codec;
