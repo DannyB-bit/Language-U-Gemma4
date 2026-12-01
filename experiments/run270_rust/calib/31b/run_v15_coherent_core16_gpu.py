@@ -324,32 +324,38 @@ class Core16LayerModule(nn.Module):
 
 
 def extract_text_cfg(model: nn.Module) -> Dict[str, Any]:
-    """Read exact Gemma 4 text configuration dynamically from HF config (never guess)."""
+    """Read exact Gemma 4 text configuration dynamically from HF config without heterogeneity guard failures."""
     cfg = getattr(model, "config", None)
     tc = getattr(cfg, "text_config", cfg)
-    lt = list(getattr(tc, "layer_types"))
-    rp = getattr(tc, "rope_parameters")
+    if hasattr(tc, "allow_global_per_layer_attribute_access"):
+        setattr(tc, "allow_global_per_layer_attribute_access", True)
+    d_tc = tc.to_dict() if hasattr(tc, "to_dict") else {}
+    get_tc = lambda k, default=None: d_tc[k] if k in d_tc else getattr(tc, k, default)
+
+    lt = list(get_tc("layer_types"))
+    rp = dict(get_tc("rope_parameters", {}))
     rp_f = rp["full_attention"]
     rp_s = rp["sliding_attention"]
-    d_mod = int(getattr(tc, "hidden_size"))
+    d_mod = int(get_tc("hidden_size"))
+    sc_val = get_tc("final_logit_softcapping", 30.0)
     return {
         "d_mod": d_mod,
-        "n_layers": int(getattr(tc, "num_hidden_layers")),
-        "ff": int(getattr(tc, "intermediate_size")),
-        "nh": int(getattr(tc, "num_attention_heads")),
-        "nkv_s": int(getattr(tc, "num_key_value_heads")),
-        "nkv_f": int(getattr(tc, "num_global_key_value_heads")),
-        "hd_s": int(getattr(tc, "head_dim")),
-        "hd_f": int(getattr(tc, "global_head_dim")),
-        "window": int(getattr(tc, "sliding_window")),
-        "eps": float(getattr(tc, "rms_norm_eps")),
+        "n_layers": int(get_tc("num_hidden_layers")),
+        "ff": int(get_tc("intermediate_size")),
+        "nh": int(get_tc("num_attention_heads")),
+        "nkv_s": int(get_tc("num_key_value_heads")),
+        "nkv_f": int(get_tc("num_global_key_value_heads")),
+        "hd_s": int(get_tc("head_dim")),
+        "hd_f": int(get_tc("global_head_dim")),
+        "window": int(get_tc("sliding_window")),
+        "eps": float(get_tc("rms_norm_eps")),
         "theta_g": float(rp_f["rope_theta"]),
         "part_g": float(rp_f.get("partial_rotary_factor", 1.0)),
         "theta_l": float(rp_s["rope_theta"]),
         "part_l": float(rp_s.get("partial_rotary_factor", 1.0)),
-        "k_eq_v": bool(getattr(tc, "attention_k_eq_v", True)),
-        "softcap": float(getattr(tc, "final_logit_softcapping", 30.0)),
-        "vocab_size": int(getattr(tc, "vocab_size")),
+        "k_eq_v": bool(get_tc("attention_k_eq_v", True)),
+        "softcap": float(sc_val) if sc_val is not None else 30.0,
+        "vocab_size": int(get_tc("vocab_size")),
         "escale": math.sqrt(float(d_mod)),
         "layer_types": lt,
     }
