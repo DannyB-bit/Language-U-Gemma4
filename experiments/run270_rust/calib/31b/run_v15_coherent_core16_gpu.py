@@ -593,6 +593,32 @@ def verify_layer_math_parity(
     return cos
 
 
+def _chunked_w4a16_dequant(self) -> torch.Tensor:
+    """Row-chunked W4A16 dequantizer keeping transient int32/scale buffers <= ~88 MiB."""
+    shifts = self._shifts.to(self.weight_packed.device)
+    sc = self.weight_scale.to(self.compute_dtype)
+    w_out = torch.empty((self.out_features, self.in_features), dtype=self.compute_dtype, device=self.weight_packed.device)
+    n_groups = sc.shape[1]
+    for r0 in range(0, self.out_features, 1024):
+        r1 = min(r0 + 1024, self.out_features)
+        nibs = (((self.weight_packed[r0:r1].unsqueeze(-1).to(torch.int32) >> shifts) & 0xF) - 8).to(self.compute_dtype)
+        w_out[r0:r1] = (nibs.reshape(r1 - r0, n_groups, self.group_size) * sc[r0:r1].unsqueeze(-1)).reshape(r1 - r0, self.in_features)
+    return w_out
+
+
+def patch_fast_w4a16_dequant() -> bool:
+    """Replace unchunked W4A16PackedLinear.dequant_weight with row-chunked version to avoid multi-GiB spikes on L4."""
+    cls = getattr(v14, "W4A16PackedLinear", None)
+    if cls is None:
+        return False
+    if getattr(cls, "_v15_chunked_patched", False):
+        return True
+    cls._v15_orig_dequant_weight = cls.dequant_weight
+    cls.dequant_weight = _chunked_w4a16_dequant
+    cls._v15_chunked_patched = True
+    return True
+
+
 @torch.no_grad()
 def collect_v15_teacher_cache(
     model: nn.Module,
@@ -619,21 +645,47 @@ def collect_v15_teacher_cache(
     buf_tk_idx: List[torch.Tensor] = []
     buf_tk_prob: List[torch.Tensor] = []
     buf_top1: List[torch.Tensor] = []
+    total_seqs = int(input_ids.shape[0])
+    t_stage0 = time.time()
     try:
         model.eval()
-        for start in range(0, input_ids.shape[0], batch_size):
+        for start in range(0, total_seqs, batch_size):
             batch = input_ids[start : start + batch_size].to(device)
             captured.clear()
             out = model(input_ids=batch, use_cache=False)
-            logits = apply_softcap(out.logits.float(), softcap)
-            probs = F.softmax(logits, dim=-1)
-            tv, ti = torch.topk(probs, k=topk, dim=-1)
-            tv = tv / tv.sum(dim=-1, keepdim=True).clamp_min(1e-9)
-            buf_tk_idx.append(ti.cpu().to(torch.int32))
-            buf_tk_prob.append(tv.cpu().to(torch.float16))
-            buf_top1.append(ti[..., 0].cpu().to(torch.int32))
+            logits_all = out.logits
+            del out
+            seq_len_b = int(logits_all.shape[1])
+            chunk_ti: List[torch.Tensor] = []
+            chunk_tv: List[torch.Tensor] = []
+            for s0 in range(0, seq_len_b, 32):
+                s1 = min(s0 + 32, seq_len_b)
+                lg_c = apply_softcap(logits_all[:, s0:s1, :].float(), softcap)
+                top_lg, ti_c = torch.topk(lg_c, k=topk, dim=-1)
+                tv_c = F.softmax(top_lg, dim=-1)
+                tv_c = tv_c / tv_c.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+                chunk_ti.append(ti_c.cpu().to(torch.int32))
+                chunk_tv.append(tv_c.cpu().to(torch.float16))
+            del logits_all
+            ti = torch.cat(chunk_ti, dim=1) if len(chunk_ti) > 1 else chunk_ti[0]
+            tv = torch.cat(chunk_tv, dim=1) if len(chunk_tv) > 1 else chunk_tv[0]
+            buf_tk_idx.append(ti)
+            buf_tk_prob.append(tv)
+            buf_top1.append(ti[..., 0])
             for idx in anchor_layers:
                 buf_h[idx].append(captured[idx])
+            done = min(start + batch_size, total_seqs)
+            if done == batch_size or done % 32 == 0 or done >= total_seqs:
+                dt = time.time() - t_stage0
+                vram_str = (
+                    f"{torch.cuda.max_memory_allocated() / (1024**3):.2f} GiB"
+                    if (device.type == "cuda" and torch.cuda.is_available())
+                    else "cpu"
+                )
+                print(
+                    f"[V15 Stage 0] cached {done}/{total_seqs} seqs | {dt:.1f}s ({dt / max(1, done):.2f}s/seq) | peak_vram={vram_str}",
+                    flush=True,
+                )
     finally:
         for hk in hooks:
             hk.remove()
@@ -1881,7 +1933,32 @@ def _selftest() -> int:
             c_parsed = extract_text_cfg(mock_model)
             assert c_parsed["nkv_s"] == 16 and c_parsed["nkv_f"] == 4 and c_parsed["hd_s"] == 256 and c_parsed["hd_f"] == 512
             assert abs(c_parsed["part_g"] - 0.25) < 1e-6 and abs(c_parsed["theta_g"] - 1000000.0) < 1.0
-            print("[Gate 1 PASS] CORE16_V15, heterogeneous config extraction & Rule 2 decontamination verified", flush=True)
+            # Verify chunked W4A16 dequant matches original bit-for-bit & sliced topk matches full-vocab softmax
+            assert patch_fast_w4a16_dequant()
+            wp_test = torch.randint(-(2**31), 2**31 - 1, (2100, 32), dtype=torch.int32)
+            ws_test = torch.randn((2100, 8), dtype=torch.float32)
+            m_w4 = v14.W4A16PackedLinear(wp_test, ws_test, compute_dtype=torch.float32)
+            w_ref = v14.W4A16PackedLinear._v15_orig_dequant_weight(m_w4)
+            w_got = m_w4.dequant_weight()
+            assert torch.equal(w_ref, w_got), f"Chunked W4A16 mismatch: {(w_ref - w_got).abs().max().item()}"
+
+            lg_raw = torch.randn((2, 48, 512), dtype=torch.float32)
+            pr_full = F.softmax(apply_softcap(lg_raw, 30.0), dim=-1)
+            tv_ref, ti_ref = torch.topk(pr_full, k=64, dim=-1)
+            tv_ref = tv_ref / tv_ref.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+            ch_ti, ch_tv = [], []
+            for s0 in range(0, lg_raw.shape[1], 32):
+                s1 = min(s0 + 32, lg_raw.shape[1])
+                top_l, ti_c = torch.topk(apply_softcap(lg_raw[:, s0:s1, :], 30.0), k=64, dim=-1)
+                tv_c = F.softmax(top_l, dim=-1)
+                tv_c = tv_c / tv_c.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+                ch_ti.append(ti_c)
+                ch_tv.append(tv_c)
+            ti_got = torch.cat(ch_ti, dim=1)
+            tv_got = torch.cat(ch_tv, dim=1)
+            assert torch.equal(ti_ref, ti_got), "Sliced topk index mismatch!"
+            assert (tv_ref - tv_got).abs().max().item() < 1e-6, "Sliced topk prob mismatch!"
+            print("[Gate 1 PASS] CORE16_V15, heterogeneous config extraction, W4A16 chunk parity & Rule 2 decontamination verified", flush=True)
         except Exception as e:
             failures += 1
             print(f"[Gate 1 FAIL] {e}", flush=True)
@@ -2069,6 +2146,19 @@ def run_v15_pipeline(args: argparse.Namespace) -> int:
     anchor_layers: Tuple[int, ...] = (5, 11, 29, 59) if sys_ram_gb >= 60.0 else ((11, 29, 59) if sys_ram_gb >= 32.0 else (29, 59))
     print(f"[V15] GPU={gpu_name} ({vram_gb:.2f} GiB) | RAM={sys_ram_gb:.1f} GiB | anchors={anchor_layers} | model={teacher_id} ({backend})", flush=True)
 
+    if vram_gb < 35.0:
+        args.calib_seqs = min(args.calib_seqs, 640)
+        args.lora_rank = min(args.lora_rank, 96)
+        args.lora_steps = min(args.lora_steps, 1200)
+        args.sparse_tail_steps = min(args.sparse_tail_steps, 250)
+        args.qat_steps = min(args.qat_steps, 240)
+        print(
+            f"[V15 Auto-Budget <35GiB] calib_seqs={args.calib_seqs} lora_rank={args.lora_rank} "
+            f"lora_steps={args.lora_steps} sparse_tail={args.sparse_tail_steps} qat_steps={args.qat_steps}",
+            flush=True,
+        )
+
+    patched_w4 = patch_fast_w4a16_dequant()
     hf_model, tok, active_backend = v14.load_teacher_model_and_tokenizer(teacher_id, backend, device=device)
     cfg = extract_text_cfg(hf_model)
     layers, embed_tokens, lm_head, softcap = v14._find_lm_components(hf_model)
@@ -2079,11 +2169,16 @@ def run_v15_pipeline(args: argparse.Namespace) -> int:
         tok, total_seqs=args.calib_seqs, seq_len=args.seq_len, seed=args.seed
     )
     parity_cos = verify_layer_math_parity(hf_model, train_ids, cfg, device)
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
 
     cap_bs = 1 if vram_gb < 30.0 else 2
-    print(f"[V15 Stage 0] Caching 60L teacher states & Top-64 logits (train={train_ids.shape[0]}, val={val_ids.shape[0]})...", flush=True)
+    print(f"[V15 Stage 0] Caching 60L teacher states & Top-64 logits (train={train_ids.shape[0]}, val={val_ids.shape[0]}, chunked_w4={patched_w4})...", flush=True)
     train_data = collect_v15_teacher_cache(hf_model, train_ids, layers, softcap, anchor_layers, topk=64, batch_size=cap_bs, device=device)
     val_data = collect_v15_teacher_cache(hf_model, val_ids, layers, softcap, anchor_layers, topk=64, batch_size=cap_bs, device=device)
+    gc.collect()
+    torch.cuda.empty_cache()
 
     # Extract only the 16 kept Core16 modules + embed + final norm, then drop ALL 44 bypassed layers immediately
     lm_root = hf_model.model.language_model if hasattr(hf_model, "model") and hasattr(hf_model.model, "language_model") else hf_model
