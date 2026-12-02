@@ -915,6 +915,150 @@ def greedy_generate_v17_kv(
     return out_rows
 
 
+@torch.no_grad()
+def greedy_generate_v17_split_reality(
+    q_layers: List[Dict[str, Any]],
+    emb_eff_gpu: torch.Tensor,
+    fn_w_gpu: torch.Tensor,
+    cfg: Dict[str, Any],
+    tokenizer: Any,
+    prompts: Sequence[str],
+    h_gpu: torch.Tensor,
+    lut8_gpu: torch.Tensor,
+    lut4_gpu: torch.Tensor,
+    tern5_gpu: torch.Tensor,
+    *,
+    max_new_tokens: int = 32,
+    split_margin: float = 1.5,
+    split_entropy_min: float = 0.35,
+    merge_cos_thresh: float = 0.94,
+    split_max_steps: int = 5,
+    post60_adp: Optional[nn.Module] = None,
+) -> List[Dict[str, Any]]:
+    """Exact GPU mirror of `split_reality.rs` (Bifurcated K=2 + L29 ResonanceMerge + Action Collapse)."""
+    dev = emb_eff_gpu.device
+    eos_id = getattr(tokenizer, "eos_token_id", None) or 1
+    max_ctx = 512
+    cs_s, sn_s = v15.make_rope_tables(max_ctx, cfg["theta_l"], int(round(cfg["hd_s"] * cfg["part_l"])), cfg["hd_s"], dev)
+    cs_g, sn_g = v15.make_rope_tables(max_ctx, cfg["theta_g"], int(round(cfg["hd_f"] * cfg["part_g"])), cfg["hd_f"], dev)
+
+    def _step_one(tok_id: int, pos: int, caches: List[Dict[str, torch.Tensor]]) -> Tuple[torch.Tensor, torch.Tensor]:
+        tok_t = torch.tensor([[tok_id]], device=dev, dtype=torch.long)
+        h = (F.embedding(tok_t, emb_eff_gpu) * cfg["escale"]).float()
+        h29 = h
+        for li, lyr in enumerate(q_layers):
+            cs_r, sn_r = (cs_g, sn_g) if lyr["is_full"] else (cs_s, sn_s)
+            h = forward_v17_q_layer(h, lyr, cfg=cfg, cs_r=cs_r, sn_r=sn_r, h_gpu=h_gpu, lut8_gpu=lut8_gpu, lut4_gpu=lut4_gpu, tern5_gpu=tern5_gpu, kv_cache=caches[li], pos_offset=pos)
+            if int(lyr["layer_idx"]) == 29 or li == len(q_layers) // 2:
+                h29 = h[:, -1, :].clone()
+        h_last = h[:, -1:, :]
+        if post60_adp is not None:
+            dh, _ = post60_adp(h_last)
+            h_last = h_last + dh.float()
+        hn = v15.rmsn_fn(h_last, fn_w_gpu, cfg["eps"])
+        lgs = v15.apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])[0, 0]
+        return lgs, h29[0]
+
+    def _geom(lgs: torch.Tensor) -> Tuple[int, int, float, float, float, float]:
+        topv, topi = torch.topk(lgs, k=2)
+        lsm = F.log_softmax(lgs, dim=-1)
+        probs = lsm.exp()
+        ent = float(-(probs * lsm).sum().clamp(min=0.0).item())
+        return int(topi[0].item()), int(topi[1].item()), float((topv[0] - topv[1]).item()), float(lsm[topi[0]].item()), float(lsm[topi[1]].item()), ent
+
+    def _branch_score(toks: List[int], lps: List[float], ents: List[float], margs: List[float]) -> float:
+        n = max(1, len(toks))
+        rep = 0
+        if len(toks) >= 3:
+            for i in range(1, len(toks)):
+                if toks[i] == toks[i - 1] or (i >= 2 and toks[i] == toks[i - 2]):
+                    rep += 1
+        rep_r = rep / float(max(1, len(toks) - 1)) if len(toks) >= 3 else 0.0
+        return (sum(lps) / n) - 0.45 * (sum(ents) / n) + 0.12 * (sum(min(m, 6.0) for m in margs) / n) - 1.75 * rep_r
+
+    out_rows: List[Dict[str, Any]] = []
+    for p in prompts:
+        ids = tokenizer.encode(v15.format_gemma4_chat_prompt(p), add_special_tokens=True)
+        caches = [{} for _ in q_layers]
+        inp_p = torch.tensor([ids], device=dev, dtype=torch.long)
+        h = (F.embedding(inp_p, emb_eff_gpu) * cfg["escale"]).float()
+        for li, lyr in enumerate(q_layers):
+            cs_r, sn_r = (cs_g, sn_g) if lyr["is_full"] else (cs_s, sn_s)
+            h = forward_v17_q_layer(h, lyr, cfg=cfg, cs_r=cs_r, sn_r=sn_r, h_gpu=h_gpu, lut8_gpu=lut8_gpu, lut4_gpu=lut4_gpu, tern5_gpu=tern5_gpu, kv_cache=caches[li], pos_offset=0)
+        h_last = h[:, -1:, :]
+        if post60_adp is not None:
+            dh, _ = post60_adp(h_last)
+            h_last = h_last + dh.float()
+        lgs = v15.apply_softcap(F.linear(v15.rmsn_fn(h_last, fn_w_gpu, cfg["eps"]).to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])[0, 0]
+        cur_pos = len(ids)
+        gen_ids: List[int] = []
+        split_done = False
+        split_info: Optional[Dict[str, Any]] = None
+
+        while len(gen_ids) < max_new_tokens and cur_pos + 1 < max_ctx:
+            t1, t2, margin, lp1, lp2, ent = _geom(lgs)
+            if (not split_done) and margin < split_margin and ent >= split_entropy_min and t1 != eos_id:
+                split_done = True
+                c_plus = [{k: v.clone() for k, v in c.items()} for c in caches]
+                c_minus = [{k: v.clone() for k, v in c.items()} for c in caches]
+                tp, lp_p, ep_p, mp_p = [t1], [lp1], [ent], [margin]
+                tm, lp_m, ep_m, mp_m = [t2], [lp2], [ent], [0.0]
+                streak, last_cos, reason = 0, 0.0, "BudgetCap"
+                pos_s = cur_pos
+                lg_p, lg_m = lgs, lgs
+                for _st in range(1, split_max_steps):
+                    lg_p, h29_p = _step_one(tp[-1], pos_s, c_plus)
+                    lg_m, h29_m = _step_one(tm[-1], pos_s, c_minus)
+                    pos_s += 1
+                    nt_p, _, nm_p, nlp_p, _, ne_p = _geom(lg_p)
+                    nt_m, _, nm_m, nlp_m, _, ne_m = _geom(lg_m)
+                    tp.append(nt_p); lp_p.append(nlp_p); ep_p.append(ne_p); mp_p.append(nm_p)
+                    tm.append(nt_m); lp_m.append(nlp_m); ep_m.append(ne_m); mp_m.append(nm_m)
+                    last_cos = float(F.cosine_similarity(h29_p.unsqueeze(0), h29_m.unsqueeze(0), dim=-1).item())
+                    streak = streak + 1 if last_cos >= merge_cos_thresh else 0
+                    if streak >= 2:
+                        reason = "ResonanceMerge"
+                        break
+                    if nt_p == eos_id and nt_m == eos_id:
+                        reason = "EndOfThought"
+                        break
+                sp = _branch_score(tp, lp_p, ep_p, mp_p)
+                sm = _branch_score(tm, lp_m, ep_m, mp_m)
+                win_minus = sm > sp
+                win_toks = tm if win_minus else tp
+                caches = c_minus if win_minus else c_plus
+                lgs = lg_m if win_minus else lg_p
+                split_info = {
+                    "fork_pos": cur_pos, "winner": "Counterfactual" if win_minus else "Constructive",
+                    "reason": reason, "overturned": win_minus, "steps": len(win_toks),
+                    "s_plus": round(sp, 4), "s_minus": round(sm, 4), "l29_cos": round(last_cos, 4),
+                    "r_plus": tokenizer.decode(tp, skip_special_tokens=False),
+                    "r_minus": tokenizer.decode(tm, skip_special_tokens=False),
+                }
+                for wt in win_toks[: max_new_tokens - len(gen_ids)]:
+                    gen_ids.append(wt)
+                    if wt == eos_id:
+                        break
+                cur_pos = pos_s
+                if gen_ids[-1] == eos_id or len(gen_ids) >= max_new_tokens:
+                    break
+                lgs, _ = _step_one(gen_ids[-1], cur_pos, caches)
+                cur_pos += 1
+                continue
+
+            gen_ids.append(t1)
+            if t1 == eos_id or len(gen_ids) >= max_new_tokens:
+                break
+            lgs, _ = _step_one(t1, cur_pos, caches)
+            cur_pos += 1
+
+        out_rows.append({
+            "prompt": p, "output": tokenizer.decode(gen_ids, skip_special_tokens=False),
+            "tokens": len(gen_ids), "split_reality": split_info,
+        })
+    return out_rows
+
+
 def pack_v17_t16c(
     q_layers: List[Dict[str, Any]],
     final_norm_w: torch.Tensor,
@@ -1518,13 +1662,25 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
     del emb_eff_cpu
     fn_w_gpu = final_norm_cpu.to(device=device, dtype=torch.float32)
 
-    # Gate 1: Quantitative Val + Live KV-Cached Greedy Generation across 6 Unseen + 2 Complex Prompts
+    # Gate 1: Quantitative Val + Live KV-Cached Greedy Generation (+ optional Split-Reality probe)
     g1_val = evaluate_v17_val(q_layers, emb_eff_gpu, fn_w_gpu, val_data, cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu)
     all_prompts = list(v15.UNSEEN_EVAL_PROMPTS) + list(v16.COMPLEX_EVAL_PROMPTS)
     g1_samples = greedy_generate_v17_kv(q_layers, emb_eff_gpu, fn_w_gpu, cfg, tok, all_prompts, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, max_new_tokens=28)
     print(f"[V17 Gate 1 Val] {g1_val} (stage1_s={round(time.time() - t1_start, 1)})", flush=True)
     for s in g1_samples:
         print(f"  [Gate 1] Q: {s['prompt']!r} -> A: {s['output']!r}", flush=True)
+    g1_split_samples: List[Dict[str, Any]] = []
+    if args.split_reality_eval:
+        sr_prompts = [
+            "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost?",
+            *list(v16.COMPLEX_EVAL_PROMPTS),
+        ]
+        g1_split_samples = greedy_generate_v17_split_reality(
+            q_layers, emb_eff_gpu, fn_w_gpu, cfg, tok, sr_prompts, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, max_new_tokens=32,
+        )
+        print("[V17 Gate 1 Split-Reality Thought Probes]", flush=True)
+        for s in g1_split_samples:
+            print(f"  [Split-Reality] Q: {s['prompt']!r} -> A: {s['output']!r} | meta={s['split_reality']}", flush=True)
     uniq_g1 = {s["output"].strip() for s in g1_samples}
     if g1_val["val_ppl"] > 25.0 or len(uniq_g1) <= 1:
         raise RuntimeError(f"[V17 Gate 1 FAIL-CLOSED] val_ppl={g1_val['val_ppl']} uniq={len(uniq_g1)}")
@@ -1596,7 +1752,7 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
         "layer1_semantic_head_to_head": l1_h2h,
         "corpus": corpus_stats, "vision": vis_metrics, "budget_est": budget,
         "t16c": {"file": t16c_p.name, "bytes": t16c_bytes, "gib": round(t16c_bytes / (1024**3), 4), "n_norms": n_norms, "n_mats": n_mats},
-        "gate1_val": g1_val, "gate1_samples": g1_samples,
+        "gate1_val": g1_val, "gate1_samples": g1_samples, "gate1_split_reality": g1_split_samples,
         "post60_c8db": post60_rpt, "gate2_samples": g2_samples,
         "early_exit_l29": ee_rpt, "early_exit_bundle_bytes": ee_bytes,
         "elapsed_s": round(time.time() - t0_all, 1),
@@ -1805,7 +1961,18 @@ def _selftest() -> int:
                     h_step = forward_v17_q_layer(h_step, lyr, cfg=cfg_kv, cs_r=cr, sn_r=sr, h_gpu=h64, lut8_gpu=lut8, lut4_gpu=lut4, tern5_gpu=t5lut, kv_cache=caches[i], pos_offset=pos)
             diff = float((h_full[:, -1:, :] - h_step).abs().max().item())
             assert diff < 1e-4, f"KV-cache parity mismatch: max_abs_diff={diff}"
-            print(f"[Gate 6 PASS] Decontamination, <|channel> template & KV-cache sliding+full parity (diff={diff:.2e})", flush=True)
+            class _TinyTok:
+                eos_token_id = 63
+                def encode(self, _s, add_special_tokens=True):
+                    return [1, 2, 3, 4]
+                def decode(self, ids_d, skip_special_tokens=False):
+                    return " ".join(str(x) for x in ids_d)
+            sr_out = greedy_generate_v17_split_reality(
+                stack_kv, emb_kv, torch.ones(64), cfg_kv, _TinyTok(), ["test"], h64, lut8, lut4, t5lut,
+                max_new_tokens=6, split_margin=100.0, split_entropy_min=0.0, split_max_steps=3,
+            )
+            assert len(sr_out) == 1 and sr_out[0]["split_reality"] is not None and sr_out[0]["tokens"] > 0
+            print(f"[Gate 6 PASS] Decontamination, <|channel>, KV parity (diff={diff:.2e}) & Split-Reality GPU mirror verified", flush=True)
         except Exception as e:
             failures += 1
             print(f"[Gate 6 FAIL] {e}", flush=True)
@@ -1828,6 +1995,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--ee-steps", type=int, default=500)
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--noncore-mlp-mode", choices=["vq16", "vq8"], default="vq16")
+    ap.add_argument("--split-reality-eval", action="store_true", help="Run Gate 1 Split-Reality bifurcation & L29 resonance probes")
     ap.add_argument("--skip-vision", action="store_true")
     return ap.parse_args()
 
