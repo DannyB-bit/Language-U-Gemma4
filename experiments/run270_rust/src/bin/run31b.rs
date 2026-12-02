@@ -27,6 +27,7 @@ use run270_rust::speculative::{
     argmax_f32, fuse_unverified_prefix_and_tree, prompt_suffix_lookup, verify_greedy_draft_batch,
     verify_greedy_tree_batch, AdaptiveDraftController, FastNGramProposalEngine, SpecTreeBuilder,
 };
+use run270_rust::split_reality::{SplitRealityConfig, SplitRealityEngine};
 use run270_rust::t16c::T16CLoadPolicy;
 use run270_rust::thread_pool::detect_fast_cpus;
 use run270_rust::tokenizer::Tokenizer;
@@ -5163,6 +5164,27 @@ fn run() -> Result<(), String> {
         None => 1,
     };
     let early_exit_l29_arg = get("--early-exit-l29");
+    let split_reality = args.iter().any(|a| a == "--split-reality");
+    let split_margin: f32 = match get("--split-margin") {
+        Some(s) => {
+            let v: f32 = s.parse().map_err(|_| format!("invalid --split-margin '{s}'"))?;
+            if !v.is_finite() || v <= 0.0 {
+                return Err(format!("--split-margin must be > 0, got {v}"));
+            }
+            v
+        }
+        None => 1.15,
+    };
+    let split_max_steps: usize = match get("--split-max-steps") {
+        Some(s) => {
+            let v: usize = s.parse().map_err(|_| format!("invalid --split-max-steps '{s}'"))?;
+            if !(2..=15).contains(&v) {
+                return Err(format!("--split-max-steps must be in 2..=15 (2*N <= 32 tree cap), got {v}"));
+            }
+            v
+        }
+        None => 12,
+    };
     let early_exit_tau: f32 = match get("--early-exit-tau") {
         Some(s) => {
             let v: f32 = s.parse().map_err(|_| format!("invalid --early-exit-tau '{s}'"))?;
@@ -6790,7 +6812,11 @@ fn run() -> Result<(), String> {
                     v_ids.push(run270_rust::vision::GEMMA4_BOI_TOKEN_ID);
                     v_ids.resize(v_ids.len() + *n_soft, run270_rust::vision::GEMMA4_IMAGE_TOKEN_ID);
                     v_ids.push(run270_rust::vision::GEMMA4_EOI_TOKEN_ID);
-                    let tail = format!("{cur_prompt_text}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+                    let tail = if split_reality {
+                        format!("{cur_prompt_text}<turn|>\n<|turn>model\n<|channel>thought\n")
+                    } else {
+                        format!("{cur_prompt_text}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
+                    };
                     v_ids.extend(tk.encode(&tail, false));
                     v_ids
                 } else if let Some((n_aud, _)) = active_audio {
@@ -6799,12 +6825,18 @@ fn run() -> Result<(), String> {
                     a_ids.push(run270_rust::audio::GEMMA4_BOA_TOKEN_ID);
                     a_ids.resize(a_ids.len() + *n_aud, run270_rust::audio::GEMMA4_AUDIO_TOKEN_ID);
                     a_ids.push(run270_rust::audio::GEMMA4_EOA_TOKEN_ID);
-                    let tail = format!("{cur_prompt_text}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+                    let tail = if split_reality {
+                        format!("{cur_prompt_text}<turn|>\n<|turn>model\n<|channel>thought\n")
+                    } else {
+                        format!("{cur_prompt_text}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
+                    };
                     a_ids.extend(tk.encode(&tail, false));
                     a_ids
                 } else {
                     let prompt = if raw_prompt {
                         cur_prompt_text.clone()
+                    } else if split_reality {
+                        format!("<|turn>user\n{cur_prompt_text}<turn|>\n<|turn>model\n<|channel>thought\n")
                     } else {
                         format!("<|turn>user\n{cur_prompt_text}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
                     };
@@ -8212,6 +8244,153 @@ fn run() -> Result<(), String> {
         println!(
             "EARLYEXIT31B exits={ee_exits} full={ee_full} exit_rate={ee_rate:.3} avg_gate_p={avg_gp:.3} tau={early_exit_tau:.3}"
         );
+    } else if split_reality {
+        let d_h = rt.cfg.d;
+        let n_layers_tot = rt.cfg.n_layers;
+        let exit_lim = 30.min(n_layers_tot);
+        let thought_end_tok: u32 = 101; // Gemma 4 `<channel|>`
+        let mut sr_cfg = SplitRealityConfig::default();
+        sr_cfg.split_margin_thresh = split_margin;
+        sr_cfg.max_split_steps = split_max_steps;
+        let mut sr_eng = SplitRealityEngine::new(sr_cfg);
+        let sr_proj = MirrorProjector::new(d_h);
+
+        let mut logits = prefill_logits;
+        let mut cur_kv_pos = ids.len();
+        let mut in_thought = !ids.ends_with(&[100, 45518, 107, 101]);
+
+        while generated.len() < cur_max_tokens {
+            if let Some((tok_plus, tok_minus)) =
+                sr_eng.maybe_bifurcate(in_thought, cur_kv_pos, &logits, thought_end_tok)?
+            {
+                let fork_kv_pos = cur_kv_pos;
+                eprintln!(
+                    "[SPLIT_REALITY] BIFURCATE at kv_pos={fork_kv_pos} R+={tok_plus}({:?}) vs R-={tok_minus}({:?})",
+                    tk.decode(&[tok_plus]),
+                    tk.decode(&[tok_minus]),
+                );
+                let mut collapsed_dec = None;
+                while sr_eng.is_split() {
+                    let (b_ids, b_depths, b_masks, idx_p, idx_m) = build_split_reality_tree(
+                        &sr_eng.constructive.tokens,
+                        &sr_eng.counterfactual.tokens,
+                    )?;
+                    let seq_n = b_ids.len();
+                    rt.truncate_kv(fork_kv_pos)?;
+                    let emb_b = rt.embed_batch(&b_ids)?;
+                    let h_mid = rt.forward_batch_with_embeds_layers_raw(
+                        emb_b,
+                        seq_n,
+                        fork_kv_pos,
+                        false,
+                        None,
+                        Some((&b_depths, &b_masks)),
+                        0,
+                        exit_lim,
+                    )?;
+                    let h29_plus = h_mid[idx_p * d_h..(idx_p + 1) * d_h].to_vec();
+                    let h29_minus = h_mid[idx_m * d_h..(idx_m + 1) * d_h].to_vec();
+                    let h_top = if exit_lim < n_layers_tot {
+                        rt.forward_batch_with_embeds_layers_raw(
+                            h_mid,
+                            seq_n,
+                            fork_kv_pos,
+                            false,
+                            None,
+                            Some((&b_depths, &b_masks)),
+                            exit_lim,
+                            n_layers_tot,
+                        )?
+                    } else {
+                        h_mid
+                    };
+                    let hp_norm = rt.finalize_hidden_states(&h_top[idx_p * d_h..(idx_p + 1) * d_h], 1, n_layers_tot, false)?;
+                    let hm_norm = rt.finalize_hidden_states(&h_top[idx_m * d_h..(idx_m + 1) * d_h], 1, n_layers_tot, false)?;
+                    let mut lp_v = rt.compute_logits(&hp_norm)?;
+                    let mut lm_v = rt.compute_logits(&hm_norm)?;
+                    apply_degeneracy_guard(&mut lp_v, &ids, &sr_eng.constructive.tokens);
+                    apply_degeneracy_guard(&mut lm_v, &ids, &sr_eng.counterfactual.tokens);
+
+                    let arena_opt = va_mirror_state.as_mut().map(|(_, ar)| ar);
+                    if let Some(dec) = sr_eng.step_split(
+                        &lp_v,
+                        &lm_v,
+                        &h29_plus,
+                        &h29_minus,
+                        &sr_proj,
+                        thought_end_tok,
+                        arena_opt,
+                    )? {
+                        collapsed_dec = Some(dec);
+                        break;
+                    }
+                }
+                let dec = collapsed_dec.ok_or("split_reality exited split loop without collapse")?;
+                let inf = sr_eng.last_interference;
+                println!(
+                    "SPLIT_REALITY_COLLAPSE winner={:?} reason={:?} overturned={} steps={} s_plus={:.3} s_minus={:.3} l29_cos={:.4} l29_ham={} committed_va={} discarded_va={}",
+                    dec.winner,
+                    dec.reason,
+                    dec.overturned_primary,
+                    dec.steps_in_split,
+                    dec.constructive_score,
+                    dec.counterfactual_score,
+                    inf.map_or(0.0, |v| v.l29_cosine),
+                    inf.map_or(0, |v| v.l29_hamming),
+                    dec.committed_mirror_writes,
+                    dec.discarded_mirror_writes,
+                );
+                // Commit ONLY the winning reality linearly into all 60 KV caches cleanly!
+                rt.truncate_kv(fork_kv_pos)?;
+                let mut win_toks = dec.winning_tokens;
+                let rem_cap = cur_max_tokens.saturating_sub(generated.len());
+                if win_toks.len() > rem_cap {
+                    win_toks.truncate(rem_cap);
+                }
+                let mut hit_eos = false;
+                let mut emit_len = 0usize;
+                for &wt in &win_toks {
+                    let step_i = generated.len();
+                    generated.push(wt);
+                    emit_len += 1;
+                    println!("[STEP {step_i}] id={wt} text={:?}", tk.decode(&[wt]));
+                    if wt == thought_end_tok {
+                        in_thought = false;
+                    }
+                    if eos.contains(&wt) {
+                        hit_eos = true;
+                        break;
+                    }
+                }
+                if hit_eos || generated.len() >= cur_max_tokens {
+                    break;
+                }
+                let commit_slice = &win_toks[..emit_len];
+                let h_win = rt.forward_batch(commit_slice, fork_kv_pos, false)?;
+                cur_kv_pos = fork_kv_pos + emit_len;
+                let last_hw = &h_win[(emit_len - 1) * d_h..emit_len * d_h];
+                logits = rt.compute_logits(last_hw)?;
+                apply_degeneracy_guard(&mut logits, &ids, &generated);
+                continue;
+            }
+
+            let step_i = generated.len();
+            let nxt = argmax_f32(&logits);
+            generated.push(nxt);
+            println!("[STEP {step_i}] id={nxt} text={:?}", tk.decode(&[nxt]));
+            if nxt == thought_end_tok {
+                in_thought = false;
+            }
+            if eos.contains(&nxt) || generated.len() >= cur_max_tokens {
+                break;
+            }
+            let td = std::time::Instant::now();
+            let step_hidden = rt.forward_batch(&[nxt], cur_kv_pos, false)?;
+            cur_kv_pos += 1;
+            logits = rt.compute_logits(&step_hidden)?;
+            apply_degeneracy_guard(&mut logits, &ids, &generated);
+            eprintln!("[run31b] split_reality k=1 step {step_i} in {:.2}s vm={:?}", td.elapsed().as_secs_f64(), proc_status_kb());
+        }
     } else {
         let mut logits = prefill_logits;
         for step in 0..cur_max_tokens {
@@ -8316,6 +8495,35 @@ fn run() -> Result<(), String> {
     }
     }
     Ok(())
+}
+
+/// Build a disjoint 2-branch tree batch (`R+` Constructive || `R-` Counterfactual) sharing a single KV prefix.
+/// Returns `(batch_ids, tree_depths, ancestor_masks, frontier_plus_idx, frontier_minus_idx)`.
+fn build_split_reality_tree(
+    plus_toks: &[u32],
+    minus_toks: &[u32],
+) -> Result<(Vec<u32>, Vec<usize>, Vec<u32>, usize, usize), String> {
+    let lp = plus_toks.len();
+    let lm = minus_toks.len();
+    if lp == 0 || lm == 0 || lp + lm > 32 {
+        return Err(format!("invalid split-reality tree lengths: lp={lp}, lm={lm} (need >=1 each, sum <=32)"));
+    }
+    let mut batch_ids = Vec::with_capacity(lp + lm);
+    let mut depths = Vec::with_capacity(lp + lm);
+    let mut masks = Vec::with_capacity(lp + lm);
+    for (i, &t) in plus_toks.iter().enumerate() {
+        batch_ids.push(t);
+        depths.push(i);
+        let m = if i == 31 { u32::MAX } else { (1u32 << (i + 1)) - 1 };
+        masks.push(m);
+    }
+    for (j, &t) in minus_toks.iter().enumerate() {
+        batch_ids.push(t);
+        depths.push(j);
+        let base = if j == 31 { u32::MAX } else { (1u32 << (j + 1)) - 1 };
+        masks.push(base << lp);
+    }
+    Ok((batch_ids, depths, masks, lp - 1, lp + lm - 1))
 }
 
 fn main() {
@@ -9147,5 +9355,23 @@ mod tests {
         entry.apply_batch_into(&x, seq_len, &mut states, None, 1, None).unwrap();
         let delta: f32 = states.iter().zip(x.iter()).map(|(a, b)| (a - b).abs()).sum();
         assert!(delta > 1e-3 && states.iter().all(|v| v.is_finite()), "expected finite non-zero glyph_bypass delta");
+    }
+
+    #[test]
+    fn split_reality_tree_disjoint_masks_and_depths() {
+        let (b_ids, depths, masks, fp, fm) = build_split_reality_tree(&[10, 11, 12], &[20, 21]).unwrap();
+        assert_eq!(b_ids, vec![10, 11, 12, 20, 21]);
+        assert_eq!(depths, vec![0, 1, 2, 0, 1]);
+        assert_eq!(fp, 2);
+        assert_eq!(fm, 4);
+        assert_eq!(masks, vec![0b00001, 0b00011, 0b00111, 0b01000, 0b11000]);
+        // Zero cross-branch attention bit overlap between R+ (0..3) and R- (3..5)
+        for &mp in &masks[..3] {
+            for &mm in &masks[3..] {
+                assert_eq!(mp & mm, 0, "cross-reality attention leakage detected!");
+            }
+        }
+        assert!(build_split_reality_tree(&[], &[1]).is_err());
+        assert!(build_split_reality_tree(&[1; 17], &[2; 16]).is_err());
     }
 }
