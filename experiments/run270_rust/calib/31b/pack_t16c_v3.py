@@ -34,6 +34,9 @@ MODE_TO_T16C: Dict[int, Tuple[int, bool]] = {
     4: (3, False),         # 3-bit symmetric bit-serial (32 + 3*plane = 1568B @ b256)
     5: (2 | 0x80, False),  # 2-bit non-uniform Gaussian symmetric (32 + 2*plane = 1056B @ b256)
     6: (3 | 0x80, False),  # 3-bit non-uniform Gaussian symmetric (32 + 3*plane = 1568B @ b256)
+    7: (9, False),         # VQ8_256: 8D antipodal lattice 256-glyph (32 + 32*16 = 544B @ b256, 1.0625 bpw)
+    8: (10, False),        # VQ4_256: 4D antipodal lattice 256-glyph (32 + 64*16 = 1056B @ b256, 2.0625 bpw)
+    9: (11, False),        # VQ16_256: 16D antipodal lattice 256-glyph (32 + 16*16 = 288B @ b256, 0.5625 bpw)
 }
 
 LAYER_PROJS: List[Tuple[str, str]] = [
@@ -68,6 +71,18 @@ def tile16_blk_bytes(block_size: int, n_bits: int, is_asym: bool) -> int:
         if is_asym:
             raise ValueError("n_bits=8 (symmetric signed INT8) requires is_asym=False")
         return 32 + block_size * 16
+    if eff_bits == 9:
+        if is_asym:
+            raise ValueError("n_bits=9 (VQ8_256 8D glyph) requires is_asym=False")
+        return 32 + (block_size // 8) * 16
+    if eff_bits == 10:
+        if is_asym:
+            raise ValueError("n_bits=10 (VQ4_256 4D glyph) requires is_asym=False")
+        return 32 + (block_size // 4) * 16
+    if eff_bits == 11:
+        if is_asym:
+            raise ValueError("n_bits=11 (VQ16_256 16D glyph) requires is_asym=False")
+        return 32 + (block_size // 16) * 16
     if not (1 <= eff_bits <= 4):
         raise ValueError(f"Unsupported n_bits={n_bits}")
     hdr_bytes = 64 if is_asym else 32
