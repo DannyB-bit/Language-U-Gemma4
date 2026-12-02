@@ -6808,7 +6808,12 @@ fn run() -> Result<(), String> {
             None => {
                 if let Some((n_soft, _)) = active_vision {
                     let mut v_ids = Vec::new();
-                    v_ids.extend(tk.encode("<|turn>user\n", true));
+                    let head = if split_reality {
+                        "<|turn>system\n<|think|>\n<turn|>\n<|turn>user\n"
+                    } else {
+                        "<|turn>user\n"
+                    };
+                    v_ids.extend(tk.encode(head, true));
                     v_ids.push(run270_rust::vision::GEMMA4_BOI_TOKEN_ID);
                     v_ids.resize(v_ids.len() + *n_soft, run270_rust::vision::GEMMA4_IMAGE_TOKEN_ID);
                     v_ids.push(run270_rust::vision::GEMMA4_EOI_TOKEN_ID);
@@ -6821,7 +6826,12 @@ fn run() -> Result<(), String> {
                     v_ids
                 } else if let Some((n_aud, _)) = active_audio {
                     let mut a_ids = Vec::new();
-                    a_ids.extend(tk.encode("<|turn>user\n", true));
+                    let head = if split_reality {
+                        "<|turn>system\n<|think|>\n<turn|>\n<|turn>user\n"
+                    } else {
+                        "<|turn>user\n"
+                    };
+                    a_ids.extend(tk.encode(head, true));
                     a_ids.push(run270_rust::audio::GEMMA4_BOA_TOKEN_ID);
                     a_ids.resize(a_ids.len() + *n_aud, run270_rust::audio::GEMMA4_AUDIO_TOKEN_ID);
                     a_ids.push(run270_rust::audio::GEMMA4_EOA_TOKEN_ID);
@@ -6836,7 +6846,7 @@ fn run() -> Result<(), String> {
                     let prompt = if raw_prompt {
                         cur_prompt_text.clone()
                     } else if split_reality {
-                        format!("<|turn>user\n{cur_prompt_text}<turn|>\n<|turn>model\n<|channel>thought\n")
+                        format!("<|turn>system\n<|think|>\n<turn|>\n<|turn>user\n{cur_prompt_text}<turn|>\n<|turn>model\n<|channel>thought\n")
                     } else {
                         format!("<|turn>user\n{cur_prompt_text}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
                     };
