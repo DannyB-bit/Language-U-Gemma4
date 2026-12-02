@@ -254,6 +254,57 @@ _LUT16_CACHE: Dict[str, torch.Tensor] = {}
 
 
 @torch.no_grad()
+def prepare_v17_gpu_cache(q_layers: List[Dict[str, Any]], device: torch.device) -> float:
+    """Pre-transpose compact V17 `uint8` codes, `fp16` scales, `inv_s`, and `int8` LR onto `device` (~3.5 GiB)."""
+    total_b = 0
+    for lyr in q_layers:
+        for prec in lyr["projs"].values():
+            if "_gpu_cache" in prec:
+                continue
+            do, di, bsize, mode_i = int(prec["do"]), int(prec["di"]), int(prec["bsize"]), int(prec["mode_i"])
+            nb_m, asym_m = p3.MODE_TO_T16C[mode_i]
+            n_tiles, n_blks = (do + 15) // 16, di // bsize
+            tblk_b = p3.tile16_blk_bytes(bsize, nb_m, asym_m)
+            pb_raw = sdc.transpose_colblock_bytes(prec["pbytes"], do, di, bsize, nb_m, asym_m, to_colblock=False) if prec["is_cb"] else prec["pbytes"]
+            arr = np.frombuffer(pb_raw, dtype=np.uint8).reshape(n_tiles, n_blks, tblk_b)
+            sc_f16 = np.frombuffer(np.ascontiguousarray(arr[:, :, :32]).tobytes(), dtype="<f2").reshape(n_tiles, n_blks, 16)
+            sc_t = torch.from_numpy(np.ascontiguousarray(sc_f16.transpose(0, 2, 1)).reshape(n_tiles * 16, n_blks)[:do]).to(device)
+            if mode_i in (7, 8, 9):
+                n_groups = bsize // (8 if mode_i == 7 else (4 if mode_i == 8 else 16))
+                codes_np = np.ascontiguousarray(arr[:, :, 32:].reshape(n_tiles, n_blks, 16, n_groups).transpose(0, 2, 1, 3)).reshape(n_tiles * 16, n_blks, n_groups)[:do]
+            elif mode_i == 1:
+                quintets = (bsize + 4) // 5
+                codes_np = np.ascontiguousarray(arr[:, :, 32:].reshape(n_tiles, n_blks, quintets, 16).transpose(0, 3, 1, 2)).reshape(n_tiles * 16, n_blks, quintets)[:do]
+            else:
+                raise ValueError(f"Unsupported V17 mode_i={mode_i}")
+            codes_t = torch.from_numpy(codes_np).to(device=device, dtype=torch.uint8)
+            inv_t = torch.from_numpy(np.ascontiguousarray(prec["inv_s"], dtype=np.float32)).to(device) if prec.get("inv_s") is not None else None
+            lr_t = None
+            if prec.get("lr_tuple") is not None:
+                su, sv, ui8, vi8 = prec["lr_tuple"]
+                lr_t = (
+                    torch.from_numpy(np.ascontiguousarray(su, dtype=np.float32)).to(device),
+                    torch.from_numpy(np.ascontiguousarray(sv, dtype=np.float32)).to(device),
+                    torch.from_numpy(np.ascontiguousarray(ui8)).to(device=device, dtype=torch.int8),
+                    torch.from_numpy(np.ascontiguousarray(vi8)).to(device=device, dtype=torch.int8),
+                )
+            prec["_gpu_cache"] = (sc_t, codes_t, inv_t, lr_t)
+            total_b += sc_t.numel() * 2 + codes_t.numel() + (inv_t.numel() * 4 if inv_t is not None else 0)
+            if lr_t is not None:
+                total_b += lr_t[0].numel() * 4 + lr_t[1].numel() * 4 + lr_t[2].numel() + lr_t[3].numel()
+    return total_b / (1024**3)
+
+
+def clear_v17_gpu_cache(q_layers: List[Dict[str, Any]]) -> None:
+    """Release pre-uploaded GPU decode tensors and empty CUDA cache."""
+    for lyr in q_layers:
+        for prec in lyr["projs"].values():
+            prec.pop("_gpu_cache", None)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+@torch.no_grad()
 def unpack_v17_proj_weight(
     prec: Dict[str, Any],
     h_gpu: torch.Tensor,
@@ -265,6 +316,36 @@ def unpack_v17_proj_weight(
 ) -> torch.Tensor:
     """Reconstruct exact `[d_out, d_in]` FP32 weight directly from packed `.t16c` bytes + inv_s + INT8 LR."""
     do, di, bsize, mode_i = int(prec["do"]), int(prec["di"]), int(prec["bsize"]), int(prec["mode_i"])
+    cached = prec.get("_gpu_cache")
+    if cached is not None and cached[0].device == device:
+        sc_t, codes_u8, inv_t, lr_t = cached
+        n_blks = di // bsize
+        codes_t = codes_u8.long()
+        if mode_i in (7, 8, 9):
+            if mode_i == 7:
+                lut = lut8_gpu
+            elif mode_i == 8:
+                lut = lut4_gpu
+            elif lut16_gpu is not None:
+                lut = lut16_gpu
+            else:
+                dk = str(device)
+                if dk not in _LUT16_CACHE:
+                    _LUT16_CACHE[dk] = torch.from_numpy(vqc.VQ16_HALF_LUT).to(device=device, dtype=torch.float32)
+                lut = _LUT16_CACHE[dk]
+            sgn = torch.where((codes_t & 0x80) != 0, -1.0, 1.0).unsqueeze(-1)
+            units = (sgn * lut[codes_t & 0x7F]).reshape(do, n_blks, bsize)
+        elif mode_i == 1:
+            units = tern5_gpu[codes_t].reshape(do, n_blks, -1)[:, :, :bsize].float()
+        else:
+            raise ValueError(f"Unsupported V17 mode_i={mode_i}")
+        w = ((units * sc_t.float().unsqueeze(-1)).reshape(-1, bsize) @ h_gpu).reshape(do, di)
+        if inv_t is not None:
+            w = w * inv_t.unsqueeze(0)
+        if lr_t is not None:
+            su_t, sv_t, ui8_t, vi8_t = lr_t
+            w = w + (ui8_t.float() * su_t.unsqueeze(1)) @ (vi8_t.float() * sv_t.unsqueeze(1))
+        return w
     is_cb = bool(prec["is_cb"])
     nb_m, asym_m = p3.MODE_TO_T16C[mode_i]
     n_tiles, n_blks = (do + 15) // 16, di // bsize
@@ -1537,6 +1618,7 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
     torch.cuda.empty_cache()
 
     cache_p = out_dir / "v17_stage0_cache.pt"
+    drive_cache_p = (drive_dir / "v17_stage0_cache.pt") if drive_dir is not None else None
     cache_sig = {
         "revision": V17_REVISION, "teacher_id": str(teacher_id), "calib_seqs": int(args.calib_seqs),
         "seq_len": int(args.seq_len), "seed": int(args.seed),
@@ -1544,12 +1626,13 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
         "hf_already_capped": hf_already_capped,
     }
     train_data = val_data = None
-    if cache_p.exists():
+    load_cache_p = cache_p if cache_p.exists() else (drive_cache_p if (drive_cache_p is not None and drive_cache_p.is_file()) else None)
+    if load_cache_p is not None:
         try:
-            ck = torch.load(cache_p, map_location="cpu", weights_only=False)
+            ck = torch.load(load_cache_p, map_location="cpu", weights_only=False)
             if ck.get("sig") == cache_sig and torch.equal(ck["train_data"]["input_ids"], train_ids) and torch.equal(ck["val_data"]["input_ids"], val_ids):
                 train_data, val_data = ck["train_data"], ck["val_data"]
-                print(f"[V17 Stage 0] Loaded cached teacher states from {cache_p}", flush=True)
+                print(f"[V17 Stage 0] Loaded cached teacher states from {load_cache_p}", flush=True)
             del ck
         except Exception as exc:
             print(f"[V17 Stage 0 Cache Miss] {exc}", flush=True)
@@ -1561,6 +1644,9 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
         torch.save({"sig": cache_sig, "train_data": train_data, "val_data": val_data}, tmp_c)
         os.replace(tmp_c, cache_p)
         print(f"[V17 Stage 0] Saved teacher cache -> {cache_p}", flush=True)
+        if drive_dir is not None:
+            v14.atomic_sync_dir(out_dir, drive_dir, [cache_p.name])
+            print(f"[V17 Stage 0] Synced teacher cache -> {drive_dir / cache_p.name}", flush=True)
 
     # Extract final norm & embed weights and offload teacher to CPU so Stage 1 has ~20+ GiB free L4 VRAM!
     lm_root = hf_model.model.language_model if hasattr(hf_model, "model") and hasattr(hf_model.model, "language_model") else hf_model
@@ -1632,11 +1718,20 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
     del emb_eff_cpu
     fn_w_gpu = final_norm_cpu.to(device=device, dtype=torch.float32)
 
+    t16c_p = out_dir / "gemma4_31b_v17_lattice_glyph.t16c"
+    _, _, ck_b = pack_v17_t16c(q_layers, final_norm_cpu, emb_pb, cfg, t16c_p, vis_norms=vis_norms, vis_mats=vis_mats, ee_norm_path=None, bsize=V17_BLOCK_SIZE)
+    if drive_dir is not None:
+        v14.atomic_sync_dir(out_dir, drive_dir, [t16c_p.name])
+    print(f"[V17 Stage 1 Checkpoint] Saved base .t16c ({ck_b / (1024**3):.4f} GiB) -> {drive_dir or out_dir}", flush=True)
+
+    cache_gib = prepare_v17_gpu_cache(q_layers, device)
+    print(f"[V17 GPU Cache] Pre-loaded 56L compact codes onto VRAM ({cache_gib:.2f} GiB)", flush=True)
+
     # Gate 1: Quantitative Val + Live KV-Cached Greedy Generation (+ optional Split-Reality probe)
     g1_val = evaluate_v17_val(q_layers, emb_eff_gpu, fn_w_gpu, val_data, cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu)
+    print(f"[V17 Gate 1 Val] {g1_val} (stage1_s={round(time.time() - t1_start, 1)})", flush=True)
     all_prompts = list(v15.UNSEEN_EVAL_PROMPTS) + list(v16.COMPLEX_EVAL_PROMPTS)
     g1_samples = greedy_generate_v17_kv(q_layers, emb_eff_gpu, fn_w_gpu, cfg, tok, all_prompts, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, max_new_tokens=28)
-    print(f"[V17 Gate 1 Val] {g1_val} (stage1_s={round(time.time() - t1_start, 1)})", flush=True)
     for s in g1_samples:
         print(f"  [Gate 1] Q: {s['prompt']!r} -> A: {s['output']!r}", flush=True)
     g1_split_samples: List[Dict[str, Any]] = []
@@ -1674,6 +1769,7 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
         g2_samples = greedy_generate_v17_kv(q_layers, emb_eff_gpu, fn_w_gpu, cfg, tok, all_prompts, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, max_new_tokens=28, post60_adp=post60_adp)
     else:
         g2_samples = g1_samples
+    clear_v17_gpu_cache(q_layers)
 
     # Quantized-Manifold EarlyExit L29 (aligned to quantized V17 top-64 logits)
     @torch.no_grad()
@@ -1842,7 +1938,12 @@ def _selftest() -> int:
                 w_unp = unpack_v17_proj_weight(rec, h64, lut8, lut4, t5lut, dev, lut16_gpu=lut16)
                 cos_m = float(F.cosine_similarity((x_m @ w_unp.T).reshape(-1), (x_m @ w_eff.T).reshape(-1), dim=0).item())
                 assert cos_m >= 0.999999, f"{tag} unpack parity failed: cos={cos_m:.7f}"
-            print("[Gate 3 PASS] Exact COLBLOCK pack->unpack->matmul parity >= 0.999999 (VQ8, VQ4, VQ16, 5-trit)", flush=True)
+                prepare_v17_gpu_cache([{"projs": {"p": rec}}], dev)
+                w_cached = unpack_v17_proj_weight(rec, h64, lut8, lut4, t5lut, dev, lut16_gpu=lut16)
+                cos_c = float(F.cosine_similarity((x_m @ w_cached.T).reshape(-1), (x_m @ w_eff.T).reshape(-1), dim=0).item())
+                clear_v17_gpu_cache([{"projs": {"p": rec}}])
+                assert cos_c >= 0.999999, f"{tag} cached unpack parity failed: cos={cos_c:.7f}"
+            print("[Gate 3 PASS] Exact COLBLOCK pack->unpack->matmul parity >= 0.999999 (VQ8, VQ4, VQ16, 5-trit, cached & uncached)", flush=True)
         except Exception as e:
             failures += 1
             print(f"[Gate 3 FAIL] {e}", flush=True)
