@@ -8368,7 +8368,7 @@ fn run() -> Result<(), String> {
                 let commit_slice = &win_toks[..emit_len];
                 let h_win = rt.forward_batch(commit_slice, fork_kv_pos, false)?;
                 cur_kv_pos = fork_kv_pos + emit_len;
-                let last_hw = &h_win[(emit_len - 1) * d_h..emit_len * d_h];
+                let last_hw = &h_win[h_win.len() - d_h..];
                 logits = rt.compute_logits(last_hw)?;
                 apply_degeneracy_guard(&mut logits, &ids, &generated);
                 continue;
