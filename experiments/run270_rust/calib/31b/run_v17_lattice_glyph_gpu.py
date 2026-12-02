@@ -530,13 +530,13 @@ def _pack_3b_gauss_matrix(
     w_dev = w_f32.to(device=device, dtype=torch.float32)
     w_rot = (w_dev.reshape(-1, bsize) @ h_gpu).reshape(do, di)
     if lib_fq is not None:
-        pb, sc_c, _ = v90._c_quant_and_pack_t16c(lib_fq, w_rot.cpu().numpy(), bsize, 6)
-        sc_t = torch.from_numpy(sc_c).to(device=device, dtype=torch.float32)
+        pb = v90._c_quant_and_pack_t16c(lib_fq, w_rot, bsize, 6)
+        u, sc_t, _ = v90.unpack_tile16_headers_and_units(pb, do, di, bsize, 6, h_gpu)
     else:
         pb, sc_t_cpu, _ = v15._pack_u8_bitplanes_cpu(w_rot.cpu(), bsize, 6)
         sc_t = sc_t_cpu.to(device=device, dtype=torch.float32)
-    bt, lts = v15.make_unpack_tables(device, torch.float32)
-    u = v15.unpack_planes_to_units(v15.extract_planes_u8(pb, do, di, bsize, 6).to(device), do, bsize, bt, lts[6], 3)
+        bt, lts = v15.make_unpack_tables(device, torch.float32)
+        u = v15.unpack_planes_to_units(v15.extract_planes_u8(pb, do, di, bsize, 6).to(device), do, bsize, bt, lts[6], 3)
     w_rec = v90.reconstruct_from_headers(u.reshape(do, di), sc_t, None, None, h_gpu)
     return np.ascontiguousarray(pb, dtype=np.uint8), w_rec.cpu()
 
@@ -694,7 +694,7 @@ def pack_embed_3b_gauss(
 ) -> Tuple[np.ndarray, torch.Tensor]:
     """Stream-pack `embed_tokens` (`[vocab, d_mod]`) as `3b_gauss` (`mode_i=6`) and return `(emb_pb, emb_eff_cpu_f16)`."""
     vocab_sz, d_mod = int(embed_w_cpu.shape[0]), int(embed_w_cpu.shape[1])
-    bt, lts = v15.make_unpack_tables(device, torch.float32)
+    bt, lts = (None, None) if lib_fq is not None else v15.make_unpack_tables(device, torch.float32)
     pb_chunks: List[np.ndarray] = []
     emb_eff_cpu = torch.empty((vocab_sz, d_mod), dtype=torch.float16, device="cpu")
     for r0 in range(0, vocab_sz, chunk_rows):
@@ -702,13 +702,13 @@ def pack_embed_3b_gauss(
         wc = embed_w_cpu[r0:r1].to(device=device, dtype=torch.float32)
         w_rot = (wc.reshape(-1, bsize) @ h_gpu).reshape(r1 - r0, d_mod)
         if lib_fq is not None:
-            pb_c, sc_c, _ = v90._c_quant_and_pack_t16c(lib_fq, w_rot.cpu().numpy(), bsize, 6)
-            sc_t = torch.from_numpy(sc_c).to(device=device, dtype=torch.float32)
+            pb_c = v90._c_quant_and_pack_t16c(lib_fq, w_rot, bsize, 6)
+            u_c, sc_t, _ = v90.unpack_tile16_headers_and_units(pb_c, r1 - r0, d_mod, bsize, 6, h_gpu)
         else:
             pb_c, sc_c, _ = v15._pack_u8_bitplanes_cpu(w_rot.cpu(), bsize, 6)
             sc_t = sc_c.to(device=device, dtype=torch.float32)
+            u_c = v15.unpack_planes_to_units(v15.extract_planes_u8(pb_c, r1 - r0, d_mod, bsize, 6).to(device), r1 - r0, bsize, bt, lts[6], 3)
         pb_chunks.append(np.ascontiguousarray(pb_c, dtype=np.uint8))
-        u_c = v15.unpack_planes_to_units(v15.extract_planes_u8(pb_c, r1 - r0, d_mod, bsize, 6).to(device), r1 - r0, bsize, bt, lts[6], 3)
         w_rec = v90.reconstruct_from_headers(u_c.reshape(r1 - r0, d_mod), sc_t, None, None, h_gpu)
         emb_eff_cpu[r0:r1].copy_(w_rec.to(torch.float16).cpu())
         del wc, w_rot, sc_t, u_c, w_rec
@@ -1088,8 +1088,9 @@ def pack_v17_t16c(
     if ee_norm_path is not None and ee_norm_path.is_file():
         from safetensors.torch import load_file as load_sf
         ee_sd = load_sf(str(ee_norm_path))
-        if "norm.weight" in ee_sd:
-            norms.append(("early_exit_l29.norm.weight", ee_sd["norm.weight"].float().cpu().numpy().astype("<f4")))
+        for k_ee, v_ee in ee_sd.items():
+            out_k = "model.language_model.early_exit_l29_norm.weight" if k_ee == "norm.weight" else k_ee
+            norms.append((out_k, v_ee.float().cpu().numpy().astype("<f4")))
 
     n_lm_mats = 1 + sum(len(lyr["projs"]) for lyr in q_layers)
     n_total_mats = n_lm_mats + len(vis_mats)
@@ -1761,9 +1762,9 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
     rpt_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
     exported_files.append(rpt_p.name)
 
-    sha_p = out_dir / "SHA256SUMS_V17.txt"
-    v14.write_sha256_manifest(out_dir, exported_files, sha_p)
-    exported_files.append(sha_p.name)
+    sha_name = "SHA256SUMS_V17.txt"
+    v14.write_sha256_manifest(out_dir, [out_dir / fn for fn in exported_files], manifest_name=sha_name)
+    exported_files.append(sha_name)
     print(f"[V17 Export] {t16c_p.name}: {t16c_bytes / (1024**3):.4f} GiB ({n_norms} norms, {n_mats} mats) | total={report['elapsed_s']}s", flush=True)
 
     if drive_dir is not None:
@@ -1896,12 +1897,24 @@ def _selftest() -> int:
                 },
             }
             v_pb, _ = _pack_3b_gauss_matrix(torch.randn((64, 64)) * 0.1, 64, h64, None, dev)
+            if os.name != "nt":
+                lib_fq_t = v90._compile_fast_quant(tmp_dir / "libfast_quant_selftest.so")
+                assert lib_fq_t is not None, "Expected libfast_quant on POSIX selftest"
+                w_fq_t = torch.randn((64, 64)) * 0.1
+                pb_fq, rec_fq = _pack_3b_gauss_matrix(w_fq_t, 64, h64, lib_fq_t, dev)
+                cos_fq = float(F.cosine_similarity(w_fq_t.reshape(-1), rec_fq.reshape(-1), dim=0).item())
+                assert pb_fq.ndim == 1 and pb_fq.dtype == np.uint8 and cos_fq > 0.90, f"fast_quant 3b_gauss parity failed: cos={cos_fq:.4f}"
+                emb_fq_pb, emb_fq_eff = pack_embed_3b_gauss(w_fq_t, 64, h64, lib_fq_t, dev, chunk_rows=32)
+                cos_efq = float(F.cosine_similarity(w_fq_t.reshape(-1), emb_fq_eff.float().reshape(-1), dim=0).item())
+                assert emb_fq_pb.ndim == 1 and cos_efq > 0.90, f"fast_quant embed parity failed: cos={cos_efq:.4f}"
             v_mats = [{"name": "model.vision_tower.patch_embedder.input_proj.weight", "do": 64, "di": 64, "bsize": 64, "mode_i": 6, "is_cb": False, "has_fwht": True, "pbytes": v_pb, "inv_s": None, "lr_tuple": None}]
             v_norms = [("model.vision_tower.std_bias", np.zeros(64, dtype="<f4"))]
             t16c_p = tmp_dir / "tiny_v17.t16c"
             nn_c, nm_c, nb_c = pack_v17_t16c([lyr0], torch.ones(64), emb_pb, cfg_t, t16c_p, vis_norms=v_norms, vis_mats=v_mats, bsize=64)
             ver = sdc.verify_t16c_file(t16c_p)
             assert ver["n_mats"] == 9 and ver["colblock_mats"] == 7 and nn_c == 9 and nm_c == 9
+            sha_m = v14.write_sha256_manifest(tmp_dir, [t16c_p], manifest_name="SHA256SUMS_V17.txt")
+            assert sha_m.is_file() and t16c_p.name in sha_m.read_text(encoding="utf-8")
             print(f"[Gate 4 PASS] V17 `.t16c` roundtrip verified ({nb_c} B, {nm_c} mats, 7 COLBLOCK incl. VQ16)", flush=True)
         except Exception as e:
             failures += 1
