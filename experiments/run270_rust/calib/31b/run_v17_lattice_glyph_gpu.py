@@ -478,6 +478,14 @@ def _fit_v17_semantic_lr_int8(
     return None, None
 
 
+def _compute_smoothquant_scales(w_f32: torch.Tensor, x_rms_vec: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Gentle AWQ/FWHT scaling (`sq in [0.67, 1.5]`) preserving Hadamard incoherence & OOD GeGLU stability."""
+    xr = x_rms_vec.to(device=w_f32.device, dtype=torch.float32).clamp(min=1e-5)
+    med = xr.median().clamp(min=1e-5)
+    sq = (xr / med).pow(0.20).clamp(0.67, 1.50)
+    return sq, 1.0 / sq
+
+
 @torch.no_grad()
 def quantize_vq_gptq_gpu(
     w_f32: torch.Tensor,
@@ -501,9 +509,8 @@ def quantize_vq_gptq_gpu(
     lut = torch.from_numpy(lut_np).to(device=dev, dtype=torch.float32)
     lut_n2 = (lut * lut).sum(dim=1).view(1, 1, 128)
 
-    xr = x_rms_vec.to(device=dev, dtype=torch.float32).clamp(min=1e-4)
-    inv_s = 1.0 / xr
-    w_rot = ((w_f32.float() * xr.unsqueeze(0)).reshape(-1, bsize) @ h_gpu.float()).reshape(do, n_blks, bsize)
+    sq, inv_s = _compute_smoothquant_scales(w_f32, x_rms_vec)
+    w_rot = ((w_f32.float() * sq.unsqueeze(0)).reshape(-1, bsize) @ h_gpu.float()).reshape(do, n_blks, bsize)
     h_blks_rot = _h_to_blks_rot(h_mat_hess, inv_s, h_gpu, bsize)
     u_blk = _build_cholesky_u_blocks(h_blks_rot, n_blks, bsize, dev)
 
@@ -572,9 +579,8 @@ def quantize_tern5_gptq_gpu(
     dev = w_f32.device
     do, di = int(w_f32.shape[0]), int(w_f32.shape[1])
     n_blks = di // bsize
-    xr = x_rms_vec.to(device=dev, dtype=torch.float32).clamp(min=1e-4)
-    inv_s = 1.0 / xr
-    w_rot = ((w_f32.float() * xr.unsqueeze(0)).reshape(-1, bsize) @ h_gpu.float()).reshape(do, n_blks, bsize)
+    sq, inv_s = _compute_smoothquant_scales(w_f32, x_rms_vec)
+    w_rot = ((w_f32.float() * sq.unsqueeze(0)).reshape(-1, bsize) @ h_gpu.float()).reshape(do, n_blks, bsize)
     h_blks_rot = _h_to_blks_rot(h_mat_hess, inv_s, h_gpu, bsize)
     u_blk = _build_cholesky_u_blocks(h_blks_rot, n_blks, bsize, dev)
 
@@ -706,9 +712,8 @@ def quantize_3b_gauss_gptq_gpu(
     n_tiles = (do + 15) // 16
     lv = torch.tensor([-7.430, -5.430, -3.270, -1.270, 1.270, 3.270, 5.430, 7.430], device=dev, dtype=torch.float32)
 
-    xr = x_rms_vec.to(device=dev, dtype=torch.float32).clamp(min=1e-4)
-    inv_s = 1.0 / xr
-    w_rot = ((w_dev * xr.unsqueeze(0)).reshape(-1, bsize) @ h_gpu.float()).reshape(do, n_blks, bsize)
+    sq, inv_s = _compute_smoothquant_scales(w_dev, x_rms_vec)
+    w_rot = ((w_dev * sq.unsqueeze(0)).reshape(-1, bsize) @ h_gpu.float()).reshape(do, n_blks, bsize)
     h_blks_rot = _h_to_blks_rot(h_mat_hess, inv_s, h_gpu, bsize)
     u_blk = _build_cholesky_u_blocks(h_blks_rot, n_blks, bsize, dev)
 
@@ -847,6 +852,8 @@ def forward_v17_q_layer(
 ) -> torch.Tensor:
     """On-the-fly GPU decode and exact forward of one V17 quantized layer (supports prefill + KV-cached decode)."""
     dev = x.device
+    if lyr.get("is_null", False):
+        return x.float() * lyr["layer_scalar"].to(dev)
     bsz, slen, _ = x.shape
     is_f = bool(lyr["is_full"])
     nh = int(cfg["nh"])
@@ -1177,6 +1184,9 @@ def pack_v17_t16c(
     norms: List[Tuple[str, np.ndarray]] = [("model.language_model.norm.weight", final_norm_w.detach().float().cpu().numpy().astype("<f4"))]
     for lyr in q_layers:
         pfx = f"model.language_model.layers.{lyr['layer_idx']}"
+        if lyr.get("is_null", False):
+            norms.append((f"{pfx}.layer_scalar", lyr["layer_scalar"].detach().float().cpu().numpy().astype("<f4").reshape((1,))))
+            continue
         norms.extend([
             (f"{pfx}.input_layernorm.weight", lyr["g_in"].detach().float().cpu().numpy().astype("<f4")),
             (f"{pfx}.post_attention_layernorm.weight", lyr["g_pa"].detach().float().cpu().numpy().astype("<f4")),
@@ -1730,6 +1740,9 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
     # Stage 1b: Pack Tied Embed Tokens (3b_gauss, bsize=256)
     print("[V17 Stage 1] Packing embed_tokens (3b_gauss, bsize=256)...", flush=True)
     emb_pb, emb_eff_cpu = pack_embed_3b_gauss(embed_w_cpu, V17_BLOCK_SIZE, h_gpu, lib_fq, device)
+    emb_cos = float(F.cosine_similarity(emb_eff_cpu[:1024].float().reshape(-1), embed_w_cpu[:1024].float().reshape(-1), dim=0).item())
+    print(f"[V17 Stage 1] embed_tokens 3b_gauss cos={emb_cos:.5f}", flush=True)
+    assert emb_cos >= 0.96, f"embed_tokens 3b_gauss decode parity failed: cos={emb_cos:.5f}"
     del embed_w_cpu
     gc.collect()
 
@@ -1740,15 +1753,22 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
     cs_g, sn_g = v15.make_rope_tables(args.seq_len, cfg["theta_g"], int(round(cfg["hd_f"] * cfg["part_g"])), cfg["hd_f"], device)
     q_layers: List[Dict[str, Any]] = []
     layer_logs: List[Dict[str, Any]] = []
+    n_intact_done = 0
     t1_start = time.time()
     for li in range(int(cfg["n_layers"])):
+        is_f = cfg["layer_types"][li] == "full_attention"
         if li in V17_NULL_SET:
+            ls_raw = getattr(hf_layers[li], "layer_scalar", None)
+            ls_cpu = ls_raw.detach().float().cpu().reshape((1,)) if ls_raw is not None else torch.ones((1,), dtype=torch.float32)
+            ls_val = float(ls_cpu.item())
+            if abs(ls_val - 1.0) > 1e-7:
+                X_cur = (X_cur.float() * ls_val).to(torch.float16)
+            q_layers.append({"layer_idx": li, "is_full": is_f, "is_null": True, "layer_scalar": ls_cpu, "projs": {}})
             hf_layers[li] = nn.Identity()
             gc.collect()
             torch.cuda.empty_cache()
-            print(f"[V17 Stage 1] L{li:02d} NULL BYPASS (skipped, freed)", flush=True)
+            print(f"[V17 Stage 1] L{li:02d} NULL BYPASS (layer_scalar={ls_val:.5f}, skipped & freed)", flush=True)
             continue
-        is_f = cfg["layer_types"][li] == "full_attention"
         cs_r, sn_r = (cs_g, sn_g) if is_f else (cs_s, sn_s)
         lyr_gpu = hf_layers[li].to(device)
         lyr_rec, X_cur, st = _quantize_v17_layer_sequential(
@@ -1758,12 +1778,17 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
         del lyr_gpu
         q_layers.append(lyr_rec)
         layer_logs.append(st)
+        n_intact_done += 1
         hf_layers[li] = nn.Identity()
         gc.collect()
         torch.cuda.empty_cache()
+        if li == 29 or li == 59:
+            h_ref = train_data["h_29" if li == 29 else "h_59"][:16].float()
+            h_cos = float(F.cosine_similarity(X_cur[:16].float().reshape(-1, h_ref.shape[-1]), h_ref.reshape(-1, h_ref.shape[-1]), dim=-1).mean().item())
+            print(f"[V17 Stage 1 Health] L{li:02d} vs 60L teacher cos={h_cos:.5f} | rms={float(X_cur[:16].float().pow(2).mean().sqrt().item()):.3f}", flush=True)
         if li == 0 or li % 5 == 0 or li == 59:
             vram_now = torch.cuda.memory_allocated() / (1024**3)
-            print(f"[V17 Stage 1] L{li:02d}/59 done ({st['elapsed_s']}s) | q_layers={len(q_layers)}/56 | vram={vram_now:.2f} GiB", flush=True)
+            print(f"[V17 Stage 1] L{li:02d}/59 done ({st['elapsed_s']}s) | q_layers={n_intact_done}/56 | vram={vram_now:.2f} GiB", flush=True)
 
     del hf_model, hf_layers, embed_tokens, lm_head, lm_root, X_cur
     gc.collect()
@@ -1868,7 +1893,7 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
         "revision": V17_REVISION, "gpu": gpu_name, "vram_gib": round(vram_gb, 2), "sys_ram_gib": round(sys_ram_gb, 1),
         "teacher_id": teacher_id, "backend": active_backend, "noncore_mlp_mode": args.noncore_mlp_mode,
         "codebooks_sha256": vqc.VQ_CODEBOOKS_SHA256,
-        "null_layers": list(V17_NULL_LAYERS), "intact_layers": len(q_layers),
+        "null_layers": list(V17_NULL_LAYERS), "intact_layers": n_intact_done,
         "parity_l0_l5_cos": round(parity_cos, 6), "hf_already_capped": hf_already_capped,
         "layer1_semantic_head_to_head": l1_h2h,
         "corpus": corpus_stats, "vision": vis_metrics, "budget_est": budget,
@@ -1970,9 +1995,18 @@ def _selftest() -> int:
             assert ratio_vq8 < 0.96 and ratio_t5 < 0.70 and ratio_vq16_vs_1b < 0.85, (
                 f"GPTQ ratios failed: vq8={ratio_vq8:.4f}, t5={ratio_t5:.4f}, vq16_vs_1b={ratio_vq16_vs_1b:.4f}"
             )
+            # Heavy-tailed sparse GeGLU OOD spike regression guard (prevents unclamped inv_s = 1/x_rms blowup)
+            x_sp = torch.randn((128, di)) * torch.logspace(-3.5, 1.5, di).unsqueeze(0)
+            xr_sp = torch.sqrt((x_sp * x_sp).mean(dim=0).clamp(min=1e-8))
+            rec_ood, w_ood = quantize_vq_gptq_gpu(w_syn, xr_sp, 7, None, h64, bsize=bsize, lr_rank=4, x_eval=x_sp)
+            x_ood = torch.randn((32, di))  # previously quiet channels now active OOD
+            cos_ood = float(F.cosine_similarity((x_ood @ w_ood.T).reshape(-1), (x_ood @ w_syn.T).reshape(-1), dim=0).item())
+            assert float(np.max(rec_ood["inv_s"])) <= 1.51 and cos_ood >= 0.72, (
+                f"OOD SmoothQuant guard failed: max_inv_s={float(np.max(rec_ood['inv_s'])):.2f} cos_ood={cos_ood:.4f}"
+            )
             print(
                 f"[Gate 2 PASS] Block-GPTQ beats RTN (VQ8={ratio_vq8:.4f}) & 1-bit "
-                f"(VQ16+SemLR={ratio_vq16_vs_1b:.4f}x, 5-trit={ratio_t5:.4f}x)",
+                f"(VQ16+SemLR={ratio_vq16_vs_1b:.4f}x, 5-trit={ratio_t5:.4f}x) | OOD GeGLU cos={cos_ood:.4f}",
                 flush=True,
             )
         except Exception as e:
@@ -2095,7 +2129,7 @@ def _selftest() -> int:
                 if not is_f:
                     pr["self_attn.v_proj"] = rk
                 return {"layer_idx": idx, "is_full": is_f, "g_in": torch.ones(64), "g_pa": torch.ones(64), "g_pf": torch.ones(64), "g_pff": torch.ones(64), "g_qn": torch.ones(16), "g_kn": torch.ones(16), "layer_scalar": torch.ones(1), "projs": pr}
-            stack_kv = [_mk_l(0, False), _mk_l(1, True)]
+            stack_kv = [_mk_l(0, False), {"layer_idx": 1, "is_full": False, "is_null": True, "layer_scalar": torch.tensor([0.75]), "projs": {}}, _mk_l(2, True)]
             emb_kv = torch.randn((64, 64)) * 0.1
             ids_kv = torch.randint(0, 64, (1, 7))
             cs_s, sn_s = v15.make_rope_tables(16, 1e4, 8, 16, dev)
@@ -2104,7 +2138,7 @@ def _selftest() -> int:
             for lyr in stack_kv:
                 cr, sr = (cs_g, sn_g) if lyr["is_full"] else (cs_s, sn_s)
                 h_full = forward_v17_q_layer(h_full, lyr, cfg=cfg_kv, cs_r=cr, sn_r=sr, h_gpu=h64, lut8_gpu=lut8, lut4_gpu=lut4, tern5_gpu=t5lut)
-            caches = [{}, {}]
+            caches = [{}, {}, {}]
             h_pref = F.embedding(ids_kv[:, :5], emb_kv) * 8.0
             for i, lyr in enumerate(stack_kv):
                 cr, sr = (cs_g, sn_g) if lyr["is_full"] else (cs_s, sn_s)
