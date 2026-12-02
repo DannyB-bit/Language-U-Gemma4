@@ -424,6 +424,61 @@ def _h_to_blks_rot(
 
 
 @torch.no_grad()
+def _fit_v17_semantic_lr_int8(
+    w_target: torch.Tensor,
+    w_base: torch.Tensor,
+    xv: torch.Tensor,
+    lr_rank: int,
+) -> Tuple[Optional[tuple], Optional[torch.Tensor]]:
+    """Activation-weighted ridge + SVD-INT8 low-rank residual (`y_after < 0.995 * y_base`)."""
+    do, di = int(w_target.shape[0]), int(w_target.shape[1])
+    r = min(int(lr_rank), do, di)
+    if r <= 0:
+        return None, None
+    res = w_target.float() - w_base.float()
+    err_base = float(res.norm().item())
+    if err_base <= 1e-9:
+        return None, None
+
+    def _quant_lr(a_m: torch.Tensor, b_m: torch.Tensor) -> Tuple[tuple, torch.Tensor]:
+        su = (a_m.abs().amax(dim=1) / 127.0).clamp(min=1e-8)
+        sv = (b_m.abs().amax(dim=1) / 127.0).clamp(min=1e-8)
+        ui8 = torch.clamp(torch.round(a_m / su.unsqueeze(1)), -127, 127).to(torch.int8)
+        vi8 = torch.clamp(torch.round(b_m / sv.unsqueeze(1)), -127, 127).to(torch.int8)
+        lr_t = (su.cpu().numpy().astype("<f4"), sv.cpu().numpy().astype("<f4"), ui8.cpu().numpy().astype(np.int8), vi8.cpu().numpy().astype(np.int8))
+        lr_d = (ui8.float() * su.unsqueeze(1)) @ (vi8.float() * sv.unsqueeze(1))
+        return lr_t, lr_d
+
+    x_f = xv[: min(2048, int(xv.shape[0]))].float()
+    y_err = x_f @ res.T
+    y_base = float(y_err.norm().item())
+    if x_f.shape[0] <= do:
+        _, evs = torch.linalg.eigh(y_err @ y_err.T)
+        u_f = y_err.T @ evs[:, -r:].flip(1).contiguous()
+        u_f = u_f / u_f.norm(dim=0, keepdim=True).clamp(min=1e-6)
+    else:
+        _, evs = torch.linalg.eigh(y_err.T @ y_err)
+        u_f = evs[:, -r:].flip(1).contiguous()
+    use_dual = x_f.shape[0] < di
+    gram = (x_f @ x_f.T) if use_dual else (x_f.T @ x_f)
+    reg = max(0.05 * float(gram.diagonal().mean().item()), 1e-4)
+    gram.diagonal().add_(reg)
+    rhs = (y_err @ u_f) if use_dual else (x_f.T @ (y_err @ u_f))
+    sol = torch.linalg.solve(gram, rhs)
+    v_f = (x_f.T @ sol if use_dual else sol).T.contiguous()
+    lr_t, lr_d = _quant_lr(u_f, v_f)
+    if float((y_err - (x_f @ lr_d.T)).norm().item()) < 0.995 * y_base and float(lr_d.norm().item()) <= 0.75 * err_base:
+        return lr_t, lr_d
+
+    u_s, s_s, v_s = torch.svd_lowrank(res, q=min(r + 6, min(do, di)), niter=3)
+    sr = torch.sqrt(s_s[:r].clamp(min=0.0))
+    lr_ts, lr_ds = _quant_lr(u_s[:, :r] * sr.unsqueeze(0), (v_s[:, :r] * sr.unsqueeze(0)).T)
+    if float((res - lr_ds).norm().item()) < 0.999 * err_base and float((y_err - (x_f @ lr_ds.T)).norm().item()) <= y_base * 1.005:
+        return lr_ts, lr_ds
+    return None, None
+
+
+@torch.no_grad()
 def quantize_vq_gptq_gpu(
     w_f32: torch.Tensor,
     x_rms_vec: torch.Tensor,
@@ -483,7 +538,7 @@ def quantize_vq_gptq_gpu(
     w_lr_d = None
     if lr_rank > 0 and x_eval is not None:
         w_b0 = v90.reconstruct_from_headers(u_2d, sc, None, inv_s, h_gpu)
-        lr_tuple, w_lr_d = v90._fit_als_lr_int8(w_f32, w_b0, x_eval.to(dev), lr_rank)
+        lr_tuple, w_lr_d = _fit_v17_semantic_lr_int8(w_f32, w_b0, x_eval.to(dev), lr_rank)
     if x_eval is not None:
         vx = x_eval[: min(1024, x_eval.shape[0])].to(dev)
         sc, _, _, _, _ = v90.solve_block_ridge_headers(
@@ -552,7 +607,7 @@ def quantize_tern5_gptq_gpu(
     w_lr_d = None
     if lr_rank > 0 and x_eval is not None:
         w_b0 = v90.reconstruct_from_headers(u_2d, sc, None, inv_s, h_gpu)
-        lr_tuple, w_lr_d = v90._fit_als_lr_int8(w_f32, w_b0, x_eval.to(dev), lr_rank)
+        lr_tuple, w_lr_d = _fit_v17_semantic_lr_int8(w_f32, w_b0, x_eval.to(dev), lr_rank)
     if x_eval is not None:
         vx = x_eval[: min(1024, x_eval.shape[0])].to(dev)
         sc, _, _, _, _ = v90.solve_block_ridge_headers(
@@ -1905,7 +1960,8 @@ def _selftest() -> int:
             _, w_vq8_rtn = quantize_vq_gptq_gpu(w_syn, x_rms, 7, None, h64, bsize=bsize, lr_rank=0, x_eval=None)
             ratio_vq8 = float((y_ref - x_corr @ w_vq8_gptq.T).pow(2).mean().item()) / max(float((y_ref - x_corr @ w_vq8_rtn.T).pow(2).mean().item()), 1e-12)
 
-            _, w_vq16_sem = quantize_vq_gptq_gpu(w_syn, x_rms, 9, h_3d, h64, bsize=bsize, lr_rank=8, x_eval=x_corr)
+            rec_vq16_sem, w_vq16_sem = quantize_vq_gptq_gpu(w_syn, x_rms, 9, h_3d, h64, bsize=bsize, lr_rank=8, x_eval=x_corr)
+            assert rec_vq16_sem["lr_tuple"] is not None, "Expected _fit_v17_semantic_lr_int8 to fire on VQ16!"
             _, w_t5 = quantize_tern5_gptq_gpu(w_syn, x_rms, h_3d, h64, bsize=bsize, lr_rank=0, x_eval=None)
             w_1b = w_syn.sign() * w_syn.abs().mean(dim=-1, keepdim=True)
             e_1b = float((y_ref - x_corr @ w_1b.T).pow(2).mean().item())
