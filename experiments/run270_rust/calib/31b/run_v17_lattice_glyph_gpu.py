@@ -607,6 +607,7 @@ def pack_vision_tower_3b_gauss(
     # Live Vision Tower + embed_vision cosine parity check on 2 Optical VA frames
     vis_cos = 0.0
     full_cfg = AutoConfig.from_pretrained(str(snap_dir), local_files_only=True)
+    full_cfg.vision_config._attn_implementation = "sdpa"
     img_proc = Gemma4ImageProcessor.from_pretrained(str(snap_dir), local_files_only=True)
     frames = []
     for idx in range(2):
@@ -625,8 +626,11 @@ def pack_vision_tower_3b_gauss(
         ev = Gemma4MultimodalEmbedder(full_cfg.vision_config, full_cfg.text_config).to(device=device, dtype=torch.float32).eval()
         vt_sd = {k[len("model.vision_tower."):]: v for k, v in sd.items() if k.startswith("model.vision_tower.")}
         ev_sd = {k[len("model.embed_vision."):]: v for k, v in sd.items() if k.startswith("model.embed_vision.")}
-        vt.load_state_dict(vt_sd, strict=False)
-        ev.load_state_dict(ev_sd, strict=False)
+        m_v, _ = vt.load_state_dict(vt_sd, strict=False)
+        m_e, _ = ev.load_state_dict(ev_sd, strict=False)
+        bad_m = [k for k in (list(m_v) + list(m_e)) if ("weight" in k or "embedding" in k or "std_" in k)]
+        if bad_m:
+            raise RuntimeError(f"Vision state_dict missing weights: {bad_m[:8]}")
         out_v = vt(pixel_values=pix, pixel_position_ids=pos_ids).last_hidden_state
         proj_v = ev(out_v).detach().float()
         del vt, ev
@@ -1390,12 +1394,16 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
         os.replace(tmp_c, cache_p)
         print(f"[V17 Stage 0] Saved teacher cache -> {cache_p}", flush=True)
 
-    # Extract final norm & embed weights before Stage 1
+    # Extract final norm & embed weights and offload teacher to CPU so Stage 1 has ~20+ GiB free L4 VRAM!
     lm_root = hf_model.model.language_model if hasattr(hf_model, "model") and hasattr(hf_model.model, "language_model") else hf_model
     norm_mod = getattr(lm_root, "norm", None) or getattr(hf_model, "norm", None)
     assert norm_mod is not None
     final_norm_cpu = norm_mod.weight.detach().float().cpu()
     embed_w_cpu = embed_tokens.weight.detach().cpu()
+    hf_model.to("cpu")
+    gc.collect()
+    torch.cuda.empty_cache()
+    print(f"[V17 Stage 0->1] Offloaded teacher to CPU RAM; free GPU VRAM ready (alloc={torch.cuda.memory_allocated() / (1024**3):.2f} GiB)", flush=True)
 
     lib_fq = v90._compile_fast_quant(out_dir / "libfast_quant.so")
     h_gpu = torch.from_numpy(pa.make_sylvester_hadamard(V17_BLOCK_SIZE)).to(device=device, dtype=torch.float32)
@@ -1416,9 +1424,9 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
     del embed_w_cpu
     gc.collect()
 
-    # Stage 1c: Sequential 56-layer Lattice-VQ / 5-trit Cholesky Block-GPTQ (deleting hf_layers[l] as we go)
+    # Stage 1c: Sequential 56-layer Lattice-VQ / 5-trit Cholesky Block-GPTQ (streaming 1 layer to GPU at a time)
     print(f"[V17 Stage 1] Starting 56-layer sequential Cholesky Block-GPTQ (train_seqs={train_ids.shape[0]}, seq_len={args.seq_len})...", flush=True)
-    X_cur = (F.embedding(train_ids.long(), emb_eff_cpu.float()) * cfg["escale"]).to(torch.float16)
+    X_cur = (F.embedding(train_ids.long(), emb_eff_cpu).float() * cfg["escale"]).to(torch.float16)
     cs_s, sn_s = v15.make_rope_tables(args.seq_len, cfg["theta_l"], int(round(cfg["hd_s"] * cfg["part_l"])), cfg["hd_s"], device)
     cs_g, sn_g = v15.make_rope_tables(args.seq_len, cfg["theta_g"], int(round(cfg["hd_f"] * cfg["part_g"])), cfg["hd_f"], device)
     q_layers: List[Dict[str, Any]] = []
@@ -1426,19 +1434,21 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
     t1_start = time.time()
     for li in range(int(cfg["n_layers"])):
         if li in V17_NULL_SET:
-            hf_layers[li] = None
+            hf_layers[li] = nn.Identity()
             gc.collect()
             torch.cuda.empty_cache()
             print(f"[V17 Stage 1] L{li:02d} NULL BYPASS (skipped, freed)", flush=True)
             continue
         is_f = cfg["layer_types"][li] == "full_attention"
         cs_r, sn_r = (cs_g, sn_g) if is_f else (cs_s, sn_s)
+        lyr_gpu = hf_layers[li].to(device)
         lyr_rec, X_cur, st = _quantize_v17_layer_sequential(
-            li, hf_layers[li], X_cur, cfg, cs_r, sn_r, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, device, bsize=V17_BLOCK_SIZE,
+            li, lyr_gpu, X_cur, cfg, cs_r, sn_r, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, device, bsize=V17_BLOCK_SIZE,
         )
+        del lyr_gpu
         q_layers.append(lyr_rec)
         layer_logs.append(st)
-        hf_layers[li] = None
+        hf_layers[li] = nn.Identity()
         gc.collect()
         torch.cuda.empty_cache()
         if li == 0 or li % 5 == 0 or li == 59:
