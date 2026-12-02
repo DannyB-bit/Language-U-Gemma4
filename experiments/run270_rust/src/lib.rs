@@ -14,6 +14,7 @@ pub mod packed;
 pub mod safetensors;
 pub mod sha256;
 pub mod speculative;
+pub mod split_reality;
 pub mod t16c;
 pub mod thread_pool;
 pub mod tokenizer;
