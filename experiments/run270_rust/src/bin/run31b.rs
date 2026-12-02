@@ -8267,11 +8267,11 @@ fn run() -> Result<(), String> {
 
         let mut logits = prefill_logits;
         let mut cur_kv_pos = ids.len();
-        let mut in_thought = !ids.ends_with(&[100, 45518, 107, 101]);
-
+        // Allow Split-Reality bifurcation inside `<|channel>thought` AND during direct reasoning turns
+        // (some QAT models immediately close `<channel|>` and perform step-by-step reasoning inline).
         while generated.len() < cur_max_tokens {
             if let Some((tok_plus, tok_minus)) =
-                sr_eng.maybe_bifurcate(in_thought, cur_kv_pos, &logits, thought_end_tok)?
+                sr_eng.maybe_bifurcate(true, cur_kv_pos, &logits, thought_end_tok)?
             {
                 let fork_kv_pos = cur_kv_pos;
                 eprintln!(
@@ -8338,7 +8338,7 @@ fn run() -> Result<(), String> {
                 let dec = collapsed_dec.ok_or("split_reality exited split loop without collapse")?;
                 let inf = sr_eng.last_interference;
                 println!(
-                    "SPLIT_REALITY_COLLAPSE winner={:?} reason={:?} overturned={} steps={} s_plus={:.3} s_minus={:.3} l29_cos={:.4} l29_ham={} committed_va={} discarded_va={}",
+                    "SPLIT_REALITY_COLLAPSE winner={:?} reason={:?} overturned={} steps={} s_plus={:.3} s_minus={:.3} l29_cos={:.4} l29_ham={} committed_va={} discarded_va={} r_plus={:?} r_minus={:?}",
                     dec.winner,
                     dec.reason,
                     dec.overturned_primary,
@@ -8349,6 +8349,8 @@ fn run() -> Result<(), String> {
                     inf.map_or(0, |v| v.l29_hamming),
                     dec.committed_mirror_writes,
                     dec.discarded_mirror_writes,
+                    tk.decode(&sr_eng.constructive.tokens),
+                    tk.decode(&sr_eng.counterfactual.tokens),
                 );
                 // Commit ONLY the winning reality linearly into all 60 KV caches cleanly!
                 rt.truncate_kv(fork_kv_pos)?;
@@ -8364,9 +8366,6 @@ fn run() -> Result<(), String> {
                     generated.push(wt);
                     emit_len += 1;
                     println!("[STEP {step_i}] id={wt} text={:?}", tk.decode(&[wt]));
-                    if wt == thought_end_tok {
-                        in_thought = false;
-                    }
                     if eos.contains(&wt) {
                         hit_eos = true;
                         break;
@@ -8388,9 +8387,6 @@ fn run() -> Result<(), String> {
             let nxt = argmax_f32(&logits);
             generated.push(nxt);
             println!("[STEP {step_i}] id={nxt} text={:?}", tk.decode(&[nxt]));
-            if nxt == thought_end_tok {
-                in_thought = false;
-            }
             if eos.contains(&nxt) || generated.len() >= cur_max_tokens {
                 break;
             }
