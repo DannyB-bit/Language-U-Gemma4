@@ -1,0 +1,12 @@
+name: swe_agent
+model: gemma-4-31b-it-qat-w4a16-ct
+description: Final v13 single 31B SWE agent combining V10/0.22 + v11 splices + LG1-3 loop guards, exact 6 core tools, T=0.2, 16384/4096 anti-truncation, and 90s/28c/7m/80t runtime-safe budget.
+instruction: !include prompts/system.md
+tools:
+  - run_command
+  - read_file
+  - edit_file
+  - write_file
+  - get_status
+  - submit_patch
+generate_content_config: !include configs/sampling.yaml
