@@ -1,0 +1,1760 @@
+#!/usr/bin/env python3
+"""Language-U V17: Lattice Glyph-Core Brain (56 Intact Layers + 27L Vision + Tied 3b_gauss Embed).
+
+Direct sub-byte / low-bit multi-dimensional Lattice-VQ & 5-trit Cholesky Block-GPTQ re-encoding of
+all 56 intact Gemma 4 31B layers (dropping only the 4 empirically verified null bypasses 16, 18, 40, 45):
+  - Boundary L0, L59: VQ4_256 (`mode_i=8 | COLBLOCK`, LR 16 q/o/mlp, 12 k/v).
+  - Inner 17 Atlas Cores (5, 11, 20, 24, 26, 27, 28, 29, 32, 33, 36, 41, 43, 46, 48, 49, 55):
+      self_attn.* in VQ4_256 (`mode_i=8 | COLBLOCK`, LR 16 q/o, 8 k/v);
+      mlp.*       in 5-trit  (`mode_i=1 | COLBLOCK`, LR 16).
+  - 37 non-core intact layers:
+      self_attn.* in 5-trit  (`mode_i=1 | COLBLOCK`, LR 12 q/o, 8 k/v);
+      mlp.*       in VQ8_256 (`mode_i=7 | COLBLOCK`, LR 16).
+  - Tied `embed_tokens` (`3b_gauss`, bsize=256) + 27L Vision Tower + `embed_vision` (`3b_gauss`, bsize=64).
+"""
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+THIS_DIR = Path(__file__).resolve().parent
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
+
+import pack_assistant_t16c as pa  # noqa: E402
+import pack_t16c_v3 as p3  # noqa: E402
+import run_v9_0_sparse_spinquant_qat_gpu as v90  # noqa: E402
+import run_v14_earlyexit_eagle3_gpu as v14  # noqa: E402
+import run_v15_coherent_core16_gpu as v15  # noqa: E402
+import run_v16_glyph_core_gpu as v16  # noqa: E402
+import spatial_district_converter as sdc  # noqa: E402
+import train_c8d_pattern_bank as c8d  # noqa: E402
+import vq_codebooks as vqc  # noqa: E402
+
+V17_REVISION = "v17_0_lattice_glyph_core56_vq8_vq4_tern5_vis27_ee"
+V17_BLOCK_SIZE = 256
+V17_NULL_LAYERS: Tuple[int, ...] = (16, 18, 40, 45)
+V17_NULL_SET = frozenset(V17_NULL_LAYERS)
+V17_BOUNDARY_LAYERS: Tuple[int, ...] = (0, 59)
+V17_CORE17_LAYERS: Tuple[int, ...] = (
+    5, 11, 20, 24, 26, 27, 28, 29, 32, 33, 36, 41, 43, 46, 48, 49, 55,
+)
+V17_CORE17_SET = frozenset(V17_CORE17_LAYERS)
+V17_INTACT_LAYERS: Tuple[int, ...] = tuple(i for i in range(60) if i not in V17_NULL_SET)
+
+
+def build_tern5_lut_np() -> np.ndarray:
+    """Exact 243x5 LUT matching `t16c.rs::build_tern5_lut` (`(c // 3^k) % 3 - 1`)."""
+    lut = np.zeros((243, 5), dtype=np.int8)
+    for c in range(243):
+        v = c
+        for k in range(5):
+            lut[c, k] = (v % 3) - 1
+            v //= 3
+    return lut
+
+
+TERN5_LUT_NP = build_tern5_lut_np()
+
+
+def get_v17_proj_spec(layer_idx: int, pname: str, bsize: int = V17_BLOCK_SIZE) -> Tuple[int, int, int, bool]:
+    """Return `(mode_i, block_size, lr_rank, is_colblock)` for V17 intact layer `layer_idx`."""
+    if layer_idx in V17_NULL_SET:
+        raise ValueError(f"Layer {layer_idx} is a V17 null-bypass layer")
+    is_attn = pname.startswith("self_attn.")
+    is_kv = ("k_proj" in pname) or ("v_proj" in pname)
+    if layer_idx in V17_BOUNDARY_LAYERS:
+        return (8, bsize, 12 if is_kv else 16, True)
+    if layer_idx in V17_CORE17_SET:
+        if is_attn:
+            return (8, bsize, 8 if is_kv else 16, True)
+        return (1, bsize, 16, True)
+    if is_attn:
+        return (1, bsize, 8 if is_kv else 12, True)
+    return (7, bsize, 16, True)
+
+
+def compute_v17_byte_budget(n_layers: int = 60, d_mod: int = 5376, ff: int = 21504, vocab_sz: int = 262144) -> Dict[str, Any]:
+    """Exact `.t16c` byte accounting across 56 intact LM layers, tied 3b_gauss embed, and 27L Vision."""
+    nh = 32
+    bsize = V17_BLOCK_SIZE
+
+    def _mb(do: int, di: int, mode_i: int, lrr: int, bs: int = bsize) -> int:
+        nb, asym = p3.MODE_TO_T16C[mode_i]
+        pb = p3.expected_tile16_bytes(do, di, bs, nb, asym)
+        inv = di * 4
+        lr = (do * 4 + lrr * 4 + do * lrr + lrr * di) if lrr > 0 else 0
+        return pb + inv + lr + 128
+
+    lm_bytes = 0
+    for l_idx in range(n_layers):
+        if l_idx in V17_NULL_SET:
+            continue
+        is_f = (l_idx + 1) % 6 == 0
+        nkv, hd = (4, 512) if is_f else (16, 256)
+        qd, kvd = nh * hd, nkv * hd
+        projs: List[Tuple[str, int, int]] = [
+            ("self_attn.q_proj", qd, d_mod),
+            ("self_attn.k_proj", kvd, d_mod),
+            ("self_attn.o_proj", d_mod, qd),
+            ("mlp.gate_proj", ff, d_mod),
+            ("mlp.up_proj", ff, d_mod),
+            ("mlp.down_proj", d_mod, ff),
+        ]
+        if not is_f:
+            projs.append(("self_attn.v_proj", kvd, d_mod))
+        for pn, do, di in projs:
+            mi, bs_p, rk, _ = get_v17_proj_spec(l_idx, pn, bsize=bsize)
+            lm_bytes += _mb(do, di, mi, rk, bs_p)
+
+    embed_bytes = p3.expected_tile16_bytes(vocab_sz, d_mod, bsize, 3 | p3.T16C_GAUSS_BIT, False) + 128
+    vis_bytes = (
+        _mb(1152, 768, 6, 0, 64)
+        + 2 * _mb(10240, 1152, 6, 0, 64)
+        + _mb(d_mod, 1152, 6, 0, 64)
+        + 27 * (4 * _mb(1152, 1152, 6, 0, 64) + 2 * _mb(4304, 1152, 6, 0, 64) + _mb(1152, 4352, 6, 0, 64))
+    )
+    text_bytes = lm_bytes + embed_bytes
+    total_bytes = text_bytes + vis_bytes
+    return {
+        "intact_layers": len(V17_INTACT_LAYERS),
+        "null_layers": len(V17_NULL_LAYERS),
+        "lm_bytes": lm_bytes,
+        "embed_bytes": embed_bytes,
+        "text_only_bytes": text_bytes,
+        "text_only_gib": round(text_bytes / (1024**3), 4),
+        "text_gib": round(text_bytes / (1024**3), 4),
+        "vision_bytes": vis_bytes,
+        "vision_gib": round(vis_bytes / (1024**3), 4),
+        "total_bytes": total_bytes,
+        "total_gib": round(total_bytes / (1024**3), 4),
+    }
+
+
+@torch.no_grad()
+def _build_cholesky_u_blocks(h_blks_rot: Optional[torch.Tensor], n_blks: int, bsize: int, device: torch.device) -> torch.Tensor:
+    """Compute upper-triangular Cholesky `U` of `H_rot^{-1}` (`U^T U = H_rot^{-1}`) per block."""
+    eye_b = torch.eye(bsize, device=device, dtype=torch.float32)
+    u_blk = eye_b.unsqueeze(0).expand(n_blks, bsize, bsize).clone()
+    if h_blks_rot is None:
+        return u_blk
+    hr = h_blks_rot.to(device=device, dtype=torch.float32)
+    hr = 0.5 * (hr + hr.mT)
+    diag_m = hr.diagonal(dim1=-2, dim2=-1).mean(dim=-1).clamp(min=1e-6)
+    for b in range(n_blks):
+        if not torch.isfinite(hr[b]).all() or float(diag_m[b].item()) <= 1e-8:
+            continue
+        l_mat = None
+        for df in (0.02, 0.05, 0.15, 0.50, 1.50):
+            try:
+                l_mat = torch.linalg.cholesky(hr[b] + (df * diag_m[b]) * eye_b)
+                break
+            except RuntimeError:
+                l_mat = None
+        if l_mat is None:
+            continue
+        hi = torch.cholesky_inverse(l_mat)
+        hi = 0.5 * (hi + hi.T)
+        try:
+            u_blk[b] = torch.linalg.cholesky(hi, upper=True)
+        except RuntimeError:
+            pass
+    return u_blk
+
+
+def _pack_fp16_scales_le(sc_f32: np.ndarray, n_tiles: int, n_blks: int) -> np.ndarray:
+    """Pack `[d_out, n_blks]` float32 scales into `[n_tiles, n_blks, 32]` LE fp16 headers."""
+    do = sc_f32.shape[0]
+    sc_pad = np.zeros((n_tiles * 16, n_blks), dtype=np.float16)
+    sc_pad[:do] = sc_f32.astype(np.float16)
+    return np.frombuffer(
+        np.ascontiguousarray(sc_pad.reshape(n_tiles, 16, n_blks).transpose(0, 2, 1)).astype("<f2").tobytes(),
+        dtype=np.uint8,
+    ).reshape(n_tiles, n_blks, 32)
+
+
+def pack_vq_payload(codes_u8: np.ndarray, sc_f32: np.ndarray, do: int, di: int, bsize: int, mode_i: int, is_cb: bool) -> bytes:
+    """Pack VQ8_256 (`mode_i=7`) or VQ4_256 (`mode_i=8`) codes & scales matching `t16c.rs` byte-for-byte."""
+    nb_m, asym_m = p3.MODE_TO_T16C[mode_i]
+    vq_dim = 8 if mode_i == 7 else 4
+    n_groups = bsize // vq_dim
+    n_tiles = (do + 15) // 16
+    n_blks = di // bsize
+    tblk_b = p3.tile16_blk_bytes(bsize, nb_m, asym_m)
+    arr = np.zeros((n_tiles, n_blks, tblk_b), dtype=np.uint8)
+    arr[:, :, :32] = _pack_fp16_scales_le(sc_f32, n_tiles, n_blks)
+    c_pad = np.zeros((n_tiles * 16, n_blks, n_groups), dtype=np.uint8)
+    c_pad[:do] = codes_u8.reshape(do, n_blks, n_groups)
+    # t16c.rs: dst[off + 32 + r * n_groups .. off + 32 + (r + 1) * n_groups]
+    arr[:, :, 32:] = np.ascontiguousarray(c_pad.reshape(n_tiles, 16, n_blks, n_groups).transpose(0, 2, 1, 3)).reshape(
+        n_tiles, n_blks, 16 * n_groups
+    )
+    raw_b = arr.tobytes()
+    return sdc.transpose_colblock_bytes(raw_b, do, di, bsize, nb_m, asym_m, to_colblock=True) if is_cb else raw_b
+
+
+def pack_tern5_payload(trits_i8: np.ndarray, sc_f32: np.ndarray, do: int, di: int, bsize: int, is_cb: bool) -> bytes:
+    """Pack 5-trit (`mode_i=1`, `eff_bits=5`) quintets & scales matching `t16c.rs::TERN5_LUT` byte-for-byte."""
+    nb_m, asym_m = p3.MODE_TO_T16C[1]
+    quintets = (bsize + 4) // 5
+    n_tiles = (do + 15) // 16
+    n_blks = di // bsize
+    tblk_b = p3.tile16_blk_bytes(bsize, nb_m, asym_m)
+    arr = np.zeros((n_tiles, n_blks, tblk_b), dtype=np.uint8)
+    arr[:, :, :32] = _pack_fp16_scales_le(sc_f32, n_tiles, n_blks)
+
+    d_pad = np.ones((n_tiles * 16, n_blks, quintets * 5), dtype=np.uint8)  # 1 -> trit 0
+    d_pad[:do, :, :bsize] = (trits_i8.reshape(do, n_blks, bsize).astype(np.int16) + 1).astype(np.uint8)
+    pow3 = np.array([1, 3, 9, 27, 81], dtype=np.uint16).reshape(1, 1, 1, 1, 5)
+    codes = (d_pad.reshape(n_tiles, 16, n_blks, quintets, 5).astype(np.uint16) * pow3).sum(axis=-1).astype(np.uint8)
+    # t16c.rs: dst[off + 32 + g * 16 + r]
+    arr[:, :, 32:] = np.ascontiguousarray(codes.transpose(0, 2, 3, 1)).reshape(n_tiles, n_blks, quintets * 16)
+    raw_b = arr.tobytes()
+    return sdc.transpose_colblock_bytes(raw_b, do, di, bsize, nb_m, asym_m, to_colblock=True) if is_cb else raw_b
+
+
+@torch.no_grad()
+def unpack_v17_proj_weight(
+    prec: Dict[str, Any],
+    h_gpu: torch.Tensor,
+    lut8_gpu: torch.Tensor,
+    lut4_gpu: torch.Tensor,
+    tern5_gpu: torch.Tensor,
+    device: torch.device,
+) -> torch.Tensor:
+    """Reconstruct exact `[d_out, d_in]` FP32 weight directly from packed `.t16c` bytes + inv_s + INT8 LR."""
+    do, di, bsize, mode_i = int(prec["do"]), int(prec["di"]), int(prec["bsize"]), int(prec["mode_i"])
+    is_cb = bool(prec["is_cb"])
+    nb_m, asym_m = p3.MODE_TO_T16C[mode_i]
+    n_tiles, n_blks = (do + 15) // 16, di // bsize
+    tblk_b = p3.tile16_blk_bytes(bsize, nb_m, asym_m)
+    pb_raw = prec["pbytes"]
+    if is_cb:
+        pb_raw = sdc.transpose_colblock_bytes(pb_raw, do, di, bsize, nb_m, asym_m, to_colblock=False)
+    arr = np.frombuffer(pb_raw, dtype=np.uint8).reshape(n_tiles, n_blks, tblk_b)
+
+    sc_f16 = np.frombuffer(np.ascontiguousarray(arr[:, :, :32]).tobytes(), dtype="<f2").reshape(n_tiles, n_blks, 16)
+    sc = torch.from_numpy(np.ascontiguousarray(sc_f16.transpose(0, 2, 1)).reshape(n_tiles * 16, n_blks)[:do].astype(np.float32)).to(device)
+
+    if mode_i in (7, 8):
+        vq_dim = 8 if mode_i == 7 else 4
+        n_groups = bsize // vq_dim
+        lut = lut8_gpu if mode_i == 7 else lut4_gpu
+        codes_np = np.ascontiguousarray(arr[:, :, 32:].reshape(n_tiles, n_blks, 16, n_groups).transpose(0, 2, 1, 3)).reshape(
+            n_tiles * 16, n_blks, n_groups
+        )[:do]
+        codes_t = torch.from_numpy(codes_np).to(device=device, dtype=torch.long)
+        idx_h = codes_t & 0x7F
+        sgn = torch.where((codes_t & 0x80) != 0, -1.0, 1.0).unsqueeze(-1)
+        units = (sgn * lut[idx_h]).reshape(do, n_blks, bsize)
+    elif mode_i == 1:
+        quintets = (bsize + 4) // 5
+        codes_np = np.ascontiguousarray(arr[:, :, 32:].reshape(n_tiles, n_blks, quintets, 16).transpose(0, 3, 1, 2)).reshape(
+            n_tiles * 16, n_blks, quintets
+        )[:do]
+        codes_t = torch.from_numpy(codes_np).to(device=device, dtype=torch.long)
+        units = tern5_gpu[codes_t].reshape(do, n_blks, quintets * 5)[:, :, :bsize].float()
+    else:
+        raise ValueError(f"Unsupported V17 mode_i={mode_i}")
+
+    w_rot = units * sc.unsqueeze(-1)
+    w = (w_rot.reshape(-1, bsize) @ h_gpu).reshape(do, di)
+    if prec.get("inv_s") is not None:
+        inv_t = torch.from_numpy(np.ascontiguousarray(prec["inv_s"], dtype=np.float32)).to(device)
+        w = w * inv_t.unsqueeze(0)
+    if prec.get("lr_tuple") is not None:
+        su, sv, ui8, vi8 = prec["lr_tuple"]
+        u_f = torch.from_numpy(np.ascontiguousarray(ui8)).to(device, dtype=torch.float32) * torch.from_numpy(np.ascontiguousarray(su)).to(device, dtype=torch.float32).unsqueeze(1)
+        v_f = torch.from_numpy(np.ascontiguousarray(vi8)).to(device, dtype=torch.float32) * torch.from_numpy(np.ascontiguousarray(sv)).to(device, dtype=torch.float32).unsqueeze(1)
+        w = w + (u_f @ v_f)
+    return w
+
+
+def _h_to_blks_rot(
+    h_in: Optional[torch.Tensor],
+    inv_s: Optional[torch.Tensor],
+    h_gpu: torch.Tensor,
+    bsize: int,
+) -> Optional[torch.Tensor]:
+    """Convert either full `[di, di]` or block-diagonal `[n_blks, bsize, bsize]` Hessian to rotated blocks."""
+    if h_in is None:
+        return None
+    if h_in.ndim == 2:
+        return v90._h_full_to_blks_rot(h_in, inv_s, h_gpu, bsize)
+    assert h_in.ndim == 3 and h_in.shape[1] == bsize and h_in.shape[2] == bsize, f"Bad 3D H shape {tuple(h_in.shape)}"
+    hb = h_in.to(device=h_gpu.device, dtype=torch.float32)
+    if inv_s is not None:
+        is_b = inv_s.to(device=h_gpu.device, dtype=torch.float32).reshape(hb.shape[0], bsize)
+        hb = hb * is_b.unsqueeze(2) * is_b.unsqueeze(1)
+    h_rot = torch.einsum("ij,bjk,kl->bil", h_gpu.float(), hb, h_gpu.float())
+    return 0.5 * (h_rot + h_rot.mT)
+
+
+@torch.no_grad()
+def quantize_vq_gptq_gpu(
+    w_f32: torch.Tensor,
+    x_rms_vec: torch.Tensor,
+    mode_i: int,
+    h_mat_hess: Optional[torch.Tensor],
+    h_gpu: torch.Tensor,
+    bsize: int = V17_BLOCK_SIZE,
+    lr_rank: int = 0,
+    x_eval: Optional[torch.Tensor] = None,
+    is_cb: bool = True,
+) -> Tuple[Dict[str, Any], torch.Tensor]:
+    """Native PyTorch Cholesky Block-GPTQ quantizer for VQ8_256 (`mode_i=7`) and VQ4_256 (`mode_i=8`)."""
+    assert mode_i in (7, 8), f"Expected mode_i in (7, 8), got {mode_i}"
+    dev = w_f32.device
+    do, di = int(w_f32.shape[0]), int(w_f32.shape[1])
+    n_blks = di // bsize
+    vq_dim = 8 if mode_i == 7 else 4
+    n_groups = bsize // vq_dim
+    lut = torch.from_numpy(vqc.VQ8_HALF_LUT if mode_i == 7 else vqc.VQ4_HALF_LUT).to(device=dev, dtype=torch.float32)
+    lut_n2 = (lut * lut).sum(dim=1).view(1, 1, 128)
+
+    xr = x_rms_vec.to(device=dev, dtype=torch.float32).clamp(min=1e-4)
+    inv_s = 1.0 / xr
+    w_rot = ((w_f32.float() * xr.unsqueeze(0)).reshape(-1, bsize) @ h_gpu.float()).reshape(do, n_blks, bsize)
+    h_blks_rot = _h_to_blks_rot(h_mat_hess, inv_s, h_gpu, bsize)
+    u_blk = _build_cholesky_u_blocks(h_blks_rot, n_blks, bsize, dev)
+
+    sc = w_rot.std(dim=-1, unbiased=False).clamp(min=1e-6)  # [do, n_blks]
+    w_cur = w_rot.clone()
+    codes = torch.empty((do, n_blks, n_groups), device=dev, dtype=torch.uint8)
+    units_rot = torch.empty((do, n_blks, bsize), device=dev, dtype=torch.float32)
+
+    for g in range(n_groups):
+        g0, g1 = g * vq_dim, (g + 1) * vq_dim
+        wg = w_cur[:, :, g0:g1]
+        z = wg / sc.unsqueeze(-1)
+        dots = torch.einsum("dbv,kv->dbk", z, lut)
+        idx = (2.0 * dots.abs() - lut_n2).argmax(dim=-1)
+        b_dot = dots.gather(-1, idx.unsqueeze(-1)).squeeze(-1)
+        neg = b_dot < 0.0
+        codes[:, :, g] = idx.to(torch.uint8) | (neg.to(torch.uint8) << 7)
+        sgn = torch.where(neg, -1.0, 1.0).unsqueeze(-1)
+        ug = sgn * lut[idx]
+        units_rot[:, :, g0:g1] = ug
+        qg = ug * sc.unsqueeze(-1)
+        if g1 < bsize:
+            gain = torch.linalg.solve_triangular(u_blk[:, g0:g1, g0:g1], u_blk[:, g0:g1, g1:], upper=True)
+            w_cur[:, :, g1:] -= torch.einsum("dbv,bvr->dbr", wg - qg, gain)
+
+    # Closed-form LS scale refinement + ALS INT8 low-rank + Block-Ridge headers
+    u_2d = units_rot.reshape(do, di)
+    suu = (units_rot * units_rot).sum(dim=-1).clamp(min=1e-8)
+    sc = ((w_rot * units_rot).sum(dim=-1) / suu).clamp(min=1e-6).half().float()
+
+    lr_tuple = None
+    w_lr_d = None
+    if lr_rank > 0 and x_eval is not None:
+        w_b0 = v90.reconstruct_from_headers(u_2d, sc, None, inv_s, h_gpu)
+        lr_tuple, w_lr_d = v90._fit_als_lr_int8(w_f32, w_b0, x_eval.to(dev), lr_rank)
+    if x_eval is not None:
+        vx = x_eval[: min(1024, x_eval.shape[0])].to(dev)
+        sc, _, _, _, _ = v90.solve_block_ridge_headers(
+            w_f32, u_2d, sc, None, h_blks_rot, inv_s, h_gpu, w_lr=w_lr_d, val_x=vx, val_y_target=F.linear(vx.float(), w_f32.float())
+        )
+    sc = sc.half().float()
+    w_eff = v90.reconstruct_from_headers(u_2d, sc, None, inv_s, h_gpu)
+    if w_lr_d is not None:
+        w_eff = w_eff + w_lr_d
+
+    pb = pack_vq_payload(codes.cpu().numpy(), sc.cpu().numpy(), do, di, bsize, mode_i, is_cb=is_cb)
+    rec = {
+        "do": do, "di": di, "bsize": bsize, "mode_i": mode_i, "is_cb": is_cb,
+        "pbytes": pb, "inv_s": inv_s.cpu().numpy().astype("<f4"), "lr_tuple": lr_tuple,
+    }
+    return rec, w_eff
+
+
+@torch.no_grad()
+def quantize_tern5_gptq_gpu(
+    w_f32: torch.Tensor,
+    x_rms_vec: torch.Tensor,
+    h_mat_hess: Optional[torch.Tensor],
+    h_gpu: torch.Tensor,
+    bsize: int = V17_BLOCK_SIZE,
+    lr_rank: int = 0,
+    x_eval: Optional[torch.Tensor] = None,
+    is_cb: bool = True,
+) -> Tuple[Dict[str, Any], torch.Tensor]:
+    """Native PyTorch Cholesky Block-GPTQ quantizer for 5-trit (`mode_i=1`, `{-1, 0, +1}`)."""
+    dev = w_f32.device
+    do, di = int(w_f32.shape[0]), int(w_f32.shape[1])
+    n_blks = di // bsize
+    xr = x_rms_vec.to(device=dev, dtype=torch.float32).clamp(min=1e-4)
+    inv_s = 1.0 / xr
+    w_rot = ((w_f32.float() * xr.unsqueeze(0)).reshape(-1, bsize) @ h_gpu.float()).reshape(do, n_blks, bsize)
+    h_blks_rot = _h_to_blks_rot(h_mat_hess, inv_s, h_gpu, bsize)
+    u_blk = _build_cholesky_u_blocks(h_blks_rot, n_blks, bsize, dev)
+
+    # Iterative Lloyd-Max optimal symmetric ternary scale initialization
+    sc = (w_rot.abs().mean(dim=-1) * 1.25).clamp(min=1e-6)
+    for _ in range(4):
+        mask = w_rot.abs() > (0.5 * sc.unsqueeze(-1))
+        cnt = mask.sum(dim=-1)
+        sc_new = (w_rot.abs() * mask).sum(dim=-1) / cnt.clamp(min=1)
+        sc = torch.where(cnt > 0, sc_new, sc).clamp(min=1e-6)
+
+    w_cur = w_rot.clone()
+    trits = torch.empty((do, n_blks, bsize), device=dev, dtype=torch.int8)
+    for c in range(bsize):
+        wc = w_cur[:, :, c]
+        tr = torch.where(wc > 0.5 * sc, 1, torch.where(wc < -0.5 * sc, -1, 0)).to(torch.int8)
+        trits[:, :, c] = tr
+        qc = tr.float() * sc
+        if c + 1 < bsize:
+            inv_d = 1.0 / u_blk[:, c, c].clamp(min=1e-12)
+            gain = u_blk[:, c, c + 1 :] * inv_d.unsqueeze(-1)  # [n_blks, rem]
+            w_cur[:, :, c + 1 :] -= (wc - qc).unsqueeze(-1) * gain.unsqueeze(0)
+
+    units_rot = trits.float()
+    u_2d = units_rot.reshape(do, di)
+    suu = (units_rot * units_rot).sum(dim=-1).clamp(min=1e-8)
+    sc = ((w_rot * units_rot).sum(dim=-1) / suu).clamp(min=1e-6).half().float()
+
+    lr_tuple = None
+    w_lr_d = None
+    if lr_rank > 0 and x_eval is not None:
+        w_b0 = v90.reconstruct_from_headers(u_2d, sc, None, inv_s, h_gpu)
+        lr_tuple, w_lr_d = v90._fit_als_lr_int8(w_f32, w_b0, x_eval.to(dev), lr_rank)
+    if x_eval is not None:
+        vx = x_eval[: min(1024, x_eval.shape[0])].to(dev)
+        sc, _, _, _, _ = v90.solve_block_ridge_headers(
+            w_f32, u_2d, sc, None, h_blks_rot, inv_s, h_gpu, w_lr=w_lr_d, val_x=vx, val_y_target=F.linear(vx.float(), w_f32.float())
+        )
+    sc = sc.half().float()
+    w_eff = v90.reconstruct_from_headers(u_2d, sc, None, inv_s, h_gpu)
+    if w_lr_d is not None:
+        w_eff = w_eff + w_lr_d
+
+    pb = pack_tern5_payload(trits.cpu().numpy(), sc.cpu().numpy(), do, di, bsize, is_cb=is_cb)
+    rec = {
+        "do": do, "di": di, "bsize": bsize, "mode_i": 1, "is_cb": is_cb,
+        "pbytes": pb, "inv_s": inv_s.cpu().numpy().astype("<f4"), "lr_tuple": lr_tuple,
+    }
+    return rec, w_eff
+
+
+def _load_safetensors_key_map(snap_dir: Path) -> Dict[str, Path]:
+    """Build `{tensor_name: safetensors_path}` index without loading tensor data."""
+    idx_file = snap_dir / "model.safetensors.index.json"
+    if idx_file.is_file():
+        wm = json.loads(idx_file.read_text(encoding="utf-8")).get("weight_map", {})
+        return {k: snap_dir / v for k, v in wm.items()}
+    key_map: Dict[str, Path] = {}
+    for sf in sorted(snap_dir.glob("*.safetensors")):
+        with p3.SafetensorsReader(sf) as rdr:
+            for k in rdr.hdr.keys():
+                if k != "__metadata__":
+                    key_map[k] = sf
+    return key_map
+
+
+def _read_vision_tensor_f32(key_map: Dict[str, Path], key: str, readers: Dict[Path, Any]) -> torch.Tensor:
+    """Read raw or W4A16-packed tensor from cached HF safetensors as contiguous float32."""
+    from safetensors import safe_open
+
+    def _get_f(sf_p: Path):
+        if sf_p not in readers:
+            readers[sf_p] = safe_open(str(sf_p), framework="pt", device="cpu")
+        return readers[sf_p]
+
+    if key in key_map:
+        return _get_f(key_map[key]).get_tensor(key).float().contiguous()
+    if key.endswith(".weight"):
+        stem = key[: -len(".weight")]
+        pk, sk = stem + ".weight_packed", stem + ".weight_scale"
+        if pk in key_map and sk in key_map:
+            wp = _get_f(key_map[pk]).get_tensor(pk)
+            ws = _get_f(key_map[sk]).get_tensor(sk)
+            mod = v14.W4A16PackedLinear(wp, ws, compute_dtype=torch.float32)
+            return mod.dequant_weight().float().contiguous()
+    raise KeyError(f"Vision tensor not found in safetensors: {key}")
+
+
+def _pack_3b_gauss_matrix(
+    w_f32: torch.Tensor,
+    bsize: int,
+    h_gpu: torch.Tensor,
+    lib_fq: Any,
+    device: torch.device,
+) -> Tuple[np.ndarray, torch.Tensor]:
+    """Pack `[d_out, d_in]` float32 matrix as `3b_gauss` (`mode_i=6`, FWHT) and return `(pbytes, w_recon_f32)`."""
+    do, di = int(w_f32.shape[0]), int(w_f32.shape[1])
+    assert di % bsize == 0, f"d_in={di} must be divisible by bsize={bsize}"
+    w_dev = w_f32.to(device=device, dtype=torch.float32)
+    w_rot = (w_dev.reshape(-1, bsize) @ h_gpu).reshape(do, di)
+    if lib_fq is not None:
+        pb, sc_c, _ = v90._c_quant_and_pack_t16c(lib_fq, w_rot.cpu().numpy(), bsize, 6)
+        sc_t = torch.from_numpy(sc_c).to(device=device, dtype=torch.float32)
+    else:
+        pb, sc_t_cpu, _ = v15._pack_u8_bitplanes_cpu(w_rot.cpu(), bsize, 6)
+        sc_t = sc_t_cpu.to(device=device, dtype=torch.float32)
+    bt, lts = v15.make_unpack_tables(device, torch.float32)
+    u = v15.unpack_planes_to_units(v15.extract_planes_u8(pb, do, di, bsize, 6).to(device), do, bsize, bt, lts[6], 3)
+    w_rec = v90.reconstruct_from_headers(u.reshape(do, di), sc_t, None, None, h_gpu)
+    return np.ascontiguousarray(pb, dtype=np.uint8), w_rec.cpu()
+
+
+@torch.no_grad()
+def pack_vision_tower_3b_gauss(
+    teacher_id: str,
+    lib_fq: Any,
+    device: torch.device,
+) -> Tuple[List[Tuple[str, np.ndarray]], List[Dict[str, Any]], Dict[str, Any]]:
+    """Pack 27L Gemma 4 Vision Tower + `embed_vision` as `3b_gauss` (bsize=64) and verify `vis_cos >= 0.975`."""
+    from huggingface_hub import snapshot_download
+    from transformers import AutoConfig, Gemma4ImageProcessor
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4MultimodalEmbedder, Gemma4VisionModel
+    from PIL import Image, ImageDraw
+
+    t0 = time.time()
+    snap_dir = Path(snapshot_download(teacher_id, local_files_only=True))
+    key_map = _load_safetensors_key_map(snap_dir)
+    if "model.vision_tower.patch_embedder.input_proj.weight" not in key_map and "model.vision_tower.patch_embedder.input_proj.weight_packed" not in key_map:
+        raise FileNotFoundError(f"Vision tower weights not found in snapshot {snap_dir}")
+
+    h64_gpu = torch.from_numpy(pa.make_sylvester_hadamard(64)).to(device=device, dtype=torch.float32)
+    readers: Dict[Path, Any] = {}
+    vis_norms: List[Tuple[str, np.ndarray]] = []
+    vis_mats: List[Dict[str, Any]] = []
+    ref_sd: Dict[str, torch.Tensor] = {}
+    q_sd: Dict[str, torch.Tensor] = {}
+
+    def _add_mat(name: str, w_t: torch.Tensor, sd_key: Optional[str] = None, pad_to: Optional[int] = None) -> None:
+        do, di_orig = int(w_t.shape[0]), int(w_t.shape[1])
+        w_in = F.pad(w_t, (0, pad_to - di_orig)) if (pad_to is not None and pad_to > di_orig) else w_t
+        pb, w_rec = _pack_3b_gauss_matrix(w_in, 64, h64_gpu, lib_fq, device)
+        vis_mats.append({
+            "name": name, "do": do, "di": int(w_in.shape[1]), "bsize": 64,
+            "mode_i": 6, "is_cb": False, "has_fwht": True, "pbytes": pb, "inv_s": None, "lr_tuple": None,
+        })
+        if sd_key is not None:
+            ref_sd[sd_key] = w_t.clone()
+            q_sd[sd_key] = w_rec[:, :di_orig].clone()
+
+    try:
+        for nk in ("model.vision_tower.std_bias", "model.vision_tower.std_scale"):
+            if nk in key_map:
+                t = _read_vision_tensor_f32(key_map, nk, readers)
+                vis_norms.append((nk, t.numpy().astype("<f4")))
+                ref_sd[nk] = t.clone()
+                q_sd[nk] = t.clone()
+
+        pos_k = "model.vision_tower.patch_embedder.position_embedding_table"
+        pos_t = _read_vision_tensor_f32(key_map, pos_k, readers)  # [2, 10240, 1152]
+        assert pos_t.ndim == 3 and pos_t.shape[0] == 2, f"Unexpected pos table shape {tuple(pos_t.shape)}"
+        ref_sd[pos_k] = pos_t.clone()
+        pb0, r0 = _pack_3b_gauss_matrix(pos_t[0], 64, h64_gpu, lib_fq, device)
+        pb1, r1 = _pack_3b_gauss_matrix(pos_t[1], 64, h64_gpu, lib_fq, device)
+        q_sd[pos_k] = torch.stack([r0, r1], dim=0)
+        for idx_p, pb_p, shape_p in ((0, pb0, pos_t[0].shape), (1, pb1, pos_t[1].shape)):
+            vis_mats.append({
+                "name": f"{pos_k}.{idx_p}", "do": int(shape_p[0]), "di": int(shape_p[1]), "bsize": 64,
+                "mode_i": 6, "is_cb": False, "has_fwht": True, "pbytes": pb_p, "inv_s": None, "lr_tuple": None,
+            })
+
+        in_k = "model.vision_tower.patch_embedder.input_proj.weight"
+        _add_mat(in_k, _read_vision_tensor_f32(key_map, in_k, readers), sd_key=in_k)
+
+        for l in range(27):
+            pfx = f"model.vision_tower.encoder.layers.{l}"
+            for ns in (
+                "input_layernorm.weight", "post_attention_layernorm.weight",
+                "pre_feedforward_layernorm.weight", "post_feedforward_layernorm.weight",
+                "self_attn.q_norm.weight", "self_attn.k_norm.weight",
+            ):
+                nk = f"{pfx}.{ns}"
+                t = _read_vision_tensor_f32(key_map, nk, readers)
+                vis_norms.append((nk, t.numpy().astype("<f4")))
+                ref_sd[nk] = t.clone()
+                q_sd[nk] = t.clone()
+            for ms, pad_di in (
+                ("self_attn.q_proj.linear.weight", None),
+                ("self_attn.k_proj.linear.weight", None),
+                ("self_attn.v_proj.linear.weight", None),
+                ("self_attn.o_proj.linear.weight", None),
+                ("mlp.gate_proj.linear.weight", None),
+                ("mlp.up_proj.linear.weight", None),
+                ("mlp.down_proj.linear.weight", 4352),
+            ):
+                mk = f"{pfx}.{ms}"
+                alt_mk = f"{pfx}.{ms.replace('.linear.weight', '.weight')}"
+                use_k = mk if (mk in key_map or mk.replace(".weight", ".weight_packed") in key_map) else alt_mk
+                _add_mat(mk, _read_vision_tensor_f32(key_map, use_k, readers), sd_key=use_k, pad_to=pad_di)
+
+        ev_k = "model.embed_vision.embedding_projection.weight"
+        _add_mat(ev_k, _read_vision_tensor_f32(key_map, ev_k, readers), sd_key=ev_k)
+    finally:
+        readers.clear()
+
+    # Live Vision Tower + embed_vision cosine parity check on 2 Optical VA frames
+    vis_cos = 0.0
+    full_cfg = AutoConfig.from_pretrained(str(snap_dir), local_files_only=True)
+    img_proc = Gemma4ImageProcessor.from_pretrained(str(snap_dir), local_files_only=True)
+    frames = []
+    for idx in range(2):
+        im = Image.new("RGB", (672, 672), (245, 248, 252))
+        dr = ImageDraw.Draw(im)
+        dr.text((20, 20), f"GEMMA4 V17 VISION PARITY FRAME {idx}", fill=(15, 20, 30))
+        for b in range(24):
+            dr.rectangle([20 + b * 25, 100 + ((idx * 37 + b * 19) % 240), 38 + b * 25, 420], fill=((b * 41) % 255, (b * 73) % 255, 180))
+        frames.append(im)
+    inp_vis = img_proc(images=frames, return_tensors="pt")
+    pix = inp_vis["pixel_values"].to(device=device, dtype=torch.float32)
+    pos_ids = inp_vis["image_position_ids"].to(device=device)
+
+    def _run_vis(sd: Dict[str, torch.Tensor]) -> torch.Tensor:
+        vt = Gemma4VisionModel(full_cfg.vision_config).to(device=device, dtype=torch.float32).eval()
+        ev = Gemma4MultimodalEmbedder(full_cfg.vision_config, full_cfg.text_config).to(device=device, dtype=torch.float32).eval()
+        vt_sd = {k[len("model.vision_tower."):]: v for k, v in sd.items() if k.startswith("model.vision_tower.")}
+        ev_sd = {k[len("model.embed_vision."):]: v for k, v in sd.items() if k.startswith("model.embed_vision.")}
+        vt.load_state_dict(vt_sd, strict=False)
+        ev.load_state_dict(ev_sd, strict=False)
+        out_v = vt(pixel_values=pix, pixel_position_ids=pos_ids).last_hidden_state
+        proj_v = ev(out_v).detach().float()
+        del vt, ev
+        return proj_v
+
+    y_ref = _run_vis(ref_sd)
+    y_q = _run_vis(q_sd)
+    vis_cos = float(F.cosine_similarity(y_q.reshape(-1, y_q.shape[-1]), y_ref.reshape(-1, y_ref.shape[-1]), dim=-1).mean().item())
+    del ref_sd, q_sd, y_ref, y_q, pix, pos_ids
+    torch.cuda.empty_cache()
+
+    vis_bytes = sum(int(m["pbytes"].size) for m in vis_mats) + sum(int(v.size * 4) for _, v in vis_norms)
+    metrics = {
+        "n_mats": len(vis_mats), "n_norms": len(vis_norms),
+        "bytes": vis_bytes, "gib": round(vis_bytes / (1024**3), 4),
+        "vis_cos": round(vis_cos, 6), "elapsed_s": round(time.time() - t0, 2),
+    }
+    print(f"[V17 Vision 27L 3b_gauss] mats={len(vis_mats)} norms={len(vis_norms)} size={metrics['gib']:.4f} GiB vis_cos={vis_cos:.6f} ({metrics['elapsed_s']}s)", flush=True)
+    if vis_cos < 0.975:
+        raise RuntimeError(f"[V17 Vision FAIL-CLOSED] vis_cos={vis_cos:.6f} < 0.975 threshold!")
+    return vis_norms, vis_mats, metrics
+
+
+@torch.no_grad()
+def pack_embed_3b_gauss(
+    embed_w_cpu: torch.Tensor,
+    bsize: int,
+    h_gpu: torch.Tensor,
+    lib_fq: Any,
+    device: torch.device,
+    chunk_rows: int = 16384,
+) -> Tuple[np.ndarray, torch.Tensor]:
+    """Stream-pack `embed_tokens` (`[vocab, d_mod]`) as `3b_gauss` (`mode_i=6`) and return `(emb_pb, emb_eff_cpu_f16)`."""
+    vocab_sz, d_mod = int(embed_w_cpu.shape[0]), int(embed_w_cpu.shape[1])
+    bt, lts = v15.make_unpack_tables(device, torch.float32)
+    pb_chunks: List[np.ndarray] = []
+    emb_eff_cpu = torch.empty((vocab_sz, d_mod), dtype=torch.float16, device="cpu")
+    for r0 in range(0, vocab_sz, chunk_rows):
+        r1 = min(r0 + chunk_rows, vocab_sz)
+        wc = embed_w_cpu[r0:r1].to(device=device, dtype=torch.float32)
+        w_rot = (wc.reshape(-1, bsize) @ h_gpu).reshape(r1 - r0, d_mod)
+        if lib_fq is not None:
+            pb_c, sc_c, _ = v90._c_quant_and_pack_t16c(lib_fq, w_rot.cpu().numpy(), bsize, 6)
+            sc_t = torch.from_numpy(sc_c).to(device=device, dtype=torch.float32)
+        else:
+            pb_c, sc_c, _ = v15._pack_u8_bitplanes_cpu(w_rot.cpu(), bsize, 6)
+            sc_t = sc_c.to(device=device, dtype=torch.float32)
+        pb_chunks.append(np.ascontiguousarray(pb_c, dtype=np.uint8))
+        u_c = v15.unpack_planes_to_units(v15.extract_planes_u8(pb_c, r1 - r0, d_mod, bsize, 6).to(device), r1 - r0, bsize, bt, lts[6], 3)
+        w_rec = v90.reconstruct_from_headers(u_c.reshape(r1 - r0, d_mod), sc_t, None, None, h_gpu)
+        emb_eff_cpu[r0:r1].copy_(w_rec.to(torch.float16).cpu())
+        del wc, w_rot, sc_t, u_c, w_rec
+    emb_pb = np.concatenate(pb_chunks, axis=0)
+    return emb_pb, emb_eff_cpu
+
+
+def compute_mlp_geglu_perm(act_energies_seq: np.ndarray, bsize: int = V17_BLOCK_SIZE) -> np.ndarray:
+    """Compute exact GeGLU neuron permutation `pi_l` aligned to `bsize` tiles via `sdc.cluster_spatial_districts`."""
+    ff = int(act_energies_seq.shape[1])
+    n_blks = ff // bsize
+    if n_blks < 2 or act_energies_seq.shape[0] < 2:
+        return np.arange(ff, dtype=np.int64)
+    n_dist = min(8, max(1, n_blks - 1))
+    shared_f = 0.25 if n_blks >= 12 else 0.0
+    perm, _, _ = sdc.cluster_spatial_districts(act_energies_seq, n_districts=n_dist, shared_frac=shared_f, block_size=bsize, n_iters=15)
+    return np.asarray(perm, dtype=np.int64)
+
+
+@torch.no_grad()
+def forward_v17_q_layer(
+    x: torch.Tensor,
+    lyr: Dict[str, Any],
+    *,
+    cfg: Dict[str, Any],
+    cs_r: torch.Tensor,
+    sn_r: torch.Tensor,
+    h_gpu: torch.Tensor,
+    lut8_gpu: torch.Tensor,
+    lut4_gpu: torch.Tensor,
+    tern5_gpu: torch.Tensor,
+    kv_cache: Optional[Dict[str, torch.Tensor]] = None,
+    pos_offset: int = 0,
+) -> torch.Tensor:
+    """On-the-fly GPU decode and exact forward of one V17 quantized layer (supports prefill + KV-cached decode)."""
+    dev = x.device
+    bsz, slen, _ = x.shape
+    is_f = bool(lyr["is_full"])
+    nh = int(cfg["nh"])
+    nkv = int(cfg["nkv_f"] if is_f else cfg["nkv_s"])
+    hd = int(cfg["hd_f"] if is_f else cfg["hd_s"])
+    rot_d = int(round(hd * (cfg["part_g"] if is_f else cfg["part_l"])))
+    rep = nh // nkv
+    eps = float(cfg["eps"])
+    win = int(cfg["window"])
+    projs = lyr["projs"]
+
+    def _lin(inp: torch.Tensor, key: str) -> torch.Tensor:
+        w = unpack_v17_proj_weight(projs[key], h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, dev)
+        y = F.linear(inp.float(), w)
+        del w
+        return y
+
+    g_in = lyr["g_in"].to(dev)
+    xn = v15.rmsn_fn(x.float(), g_in, eps)
+    q_lin = _lin(xn, "self_attn.q_proj")
+    k_lin = _lin(xn, "self_attn.k_proj")
+    q = v15.apply_rope_tensor(v15.rmsn_fn(q_lin.view(bsz, slen, nh, hd), lyr["g_qn"].to(dev), eps), cs_r[pos_offset : pos_offset + slen], sn_r[pos_offset : pos_offset + slen], rot_d, hd).transpose(1, 2)
+    k = v15.apply_rope_tensor(v15.rmsn_fn(k_lin.view(bsz, slen, nkv, hd), lyr["g_kn"].to(dev), eps), cs_r[pos_offset : pos_offset + slen], sn_r[pos_offset : pos_offset + slen], rot_d, hd).transpose(1, 2)
+    if is_f and cfg["k_eq_v"]:
+        v = v15.rmsn_fn(k_lin.view(bsz, slen, nkv, hd), None, eps).transpose(1, 2)
+    else:
+        v_lin = _lin(xn, "self_attn.v_proj")
+        v = v15.rmsn_fn(v_lin.view(bsz, slen, nkv, hd), None, eps).transpose(1, 2)
+
+    if kv_cache is not None:
+        if "k" in kv_cache:
+            k = torch.cat([kv_cache["k"], k], dim=2)
+            v = torch.cat([kv_cache["v"], v], dim=2)
+
+    k_rep = k.repeat_interleave(rep, dim=1)
+    v_rep = v.repeat_interleave(rep, dim=1)
+    if slen == 1:
+        if (not is_f) and k_rep.shape[2] > win:
+            k_rep = k_rep[:, :, -win:, :]
+            v_rep = v_rep[:, :, -win:, :]
+        ctx = F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=False, scale=1.0)
+    elif (not is_f) and (k_rep.shape[2] > win or pos_offset > 0):
+        q_pos = torch.arange(pos_offset, pos_offset + slen, device=dev)[:, None]
+        k_start = pos_offset + slen - k_rep.shape[2]
+        k_pos = torch.arange(k_start, pos_offset + slen, device=dev)[None, :]
+        mask = (q_pos >= k_pos) & ((q_pos - k_pos) < win)
+        ctx = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=mask, scale=1.0)
+    else:
+        ctx = F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=True, scale=1.0)
+
+    if kv_cache is not None:
+        if (not is_f) and k.shape[2] > win:
+            kv_cache["k"] = k[:, :, -win:, :].contiguous()
+            kv_cache["v"] = v[:, :, -win:, :].contiguous()
+        else:
+            kv_cache["k"] = k
+            kv_cache["v"] = v
+
+    o_lin = _lin(ctx.transpose(1, 2).contiguous().view(bsz, slen, nh * hd), "self_attn.o_proj")
+    xm = x.float() + v15.rmsn_fn(o_lin, lyr["g_pa"].to(dev), eps)
+    xf = v15.rmsn_fn(xm, lyr["g_pf"].to(dev), eps)
+    act = F.gelu(_lin(xf, "mlp.gate_proj"), approximate="tanh") * _lin(xf, "mlp.up_proj")
+    d_lin = _lin(act, "mlp.down_proj")
+    return (xm + v15.rmsn_fn(d_lin, lyr["g_pff"].to(dev), eps)) * lyr["layer_scalar"].to(dev)
+
+
+@torch.no_grad()
+def evaluate_v17_val(
+    q_layers: List[Dict[str, Any]],
+    emb_eff_gpu: torch.Tensor,
+    fn_w_gpu: torch.Tensor,
+    val_data: Dict[str, torch.Tensor],
+    cfg: Dict[str, Any],
+    h_gpu: torch.Tensor,
+    lut8_gpu: torch.Tensor,
+    lut4_gpu: torch.Tensor,
+    tern5_gpu: torch.Tensor,
+    post60_adp: Optional[nn.Module] = None,
+    batch_size: int = 4,
+) -> Dict[str, float]:
+    """Evaluate exact val_nll, val_ppl, and val_top1_agree on the held-out validation split."""
+    dev = emb_eff_gpu.device
+    iv = val_data["input_ids"]
+    t1_all = val_data["top1"]
+    n_val, sv = int(iv.shape[0]), int(iv.shape[1])
+    vocab_sz = int(cfg["vocab_size"])
+    cs_s, sn_s = v15.make_rope_tables(sv, cfg["theta_l"], int(round(cfg["hd_s"] * cfg["part_l"])), cfg["hd_s"], dev)
+    cs_g, sn_g = v15.make_rope_tables(sv, cfg["theta_g"], int(round(cfg["hd_f"] * cfg["part_g"])), cfg["hd_f"], dev)
+
+    ce_sum = 0.0
+    tok_cnt = 0
+    ag_hits = 0
+    for b0 in range(0, n_val, batch_size):
+        b1 = min(b0 + batch_size, n_val)
+        xb = iv[b0:b1].to(dev, dtype=torch.long)
+        t1 = t1_all[b0:b1].to(dev, dtype=torch.long)
+        h = (F.embedding(xb, emb_eff_gpu) * cfg["escale"]).float()
+        for lyr in q_layers:
+            cs_r, sn_r = (cs_g, sn_g) if lyr["is_full"] else (cs_s, sn_s)
+            h = forward_v17_q_layer(h, lyr, cfg=cfg, cs_r=cs_r, sn_r=sn_r, h_gpu=h_gpu, lut8_gpu=lut8_gpu, lut4_gpu=lut4_gpu, tern5_gpu=tern5_gpu)
+        if post60_adp is not None:
+            dh, _ = post60_adp(h)
+            h = h + dh.float()
+        hn = v15.rmsn_fn(h, fn_w_gpu, cfg["eps"])
+        lgs = v15.apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
+        ag_hits += int((lgs.argmax(dim=-1) == t1).sum().item())
+        ce_sum += float(F.cross_entropy(lgs[:, :-1].reshape(-1, vocab_sz), xb[:, 1:].reshape(-1), reduction="sum").item())
+        tok_cnt += int((b1 - b0) * (sv - 1))
+    nll = ce_sum / max(1, tok_cnt)
+    return {
+        "val_nll": round(nll, 4),
+        "val_ppl": round(math.exp(min(20.0, nll)), 3),
+        "val_top1_agree": round(ag_hits / max(1, n_val * sv), 4),
+    }
+
+
+@torch.no_grad()
+def greedy_generate_v17_kv(
+    q_layers: List[Dict[str, Any]],
+    emb_eff_gpu: torch.Tensor,
+    fn_w_gpu: torch.Tensor,
+    cfg: Dict[str, Any],
+    tokenizer: Any,
+    prompts: Sequence[str],
+    h_gpu: torch.Tensor,
+    lut8_gpu: torch.Tensor,
+    lut4_gpu: torch.Tensor,
+    tern5_gpu: torch.Tensor,
+    max_new_tokens: int = 24,
+    post60_adp: Optional[nn.Module] = None,
+) -> List[Dict[str, Any]]:
+    """Fast KV-cached greedy generation through all 56 quantized V17 layers."""
+    dev = emb_eff_gpu.device
+    eos_id = getattr(tokenizer, "eos_token_id", None) or 1
+    max_ctx = 512
+    cs_s, sn_s = v15.make_rope_tables(max_ctx, cfg["theta_l"], int(round(cfg["hd_s"] * cfg["part_l"])), cfg["hd_s"], dev)
+    cs_g, sn_g = v15.make_rope_tables(max_ctx, cfg["theta_g"], int(round(cfg["hd_f"] * cfg["part_g"])), cfg["hd_f"], dev)
+
+    out_rows: List[Dict[str, Any]] = []
+    for p in prompts:
+        ids = tokenizer.encode(v15.format_gemma4_chat_prompt(p), add_special_tokens=True)
+        caches = [{} for _ in q_layers]
+        inp_p = torch.tensor([ids], device=dev, dtype=torch.long)
+        h = (F.embedding(inp_p, emb_eff_gpu) * cfg["escale"]).float()
+        for li, lyr in enumerate(q_layers):
+            cs_r, sn_r = (cs_g, sn_g) if lyr["is_full"] else (cs_s, sn_s)
+            h = forward_v17_q_layer(h, lyr, cfg=cfg, cs_r=cs_r, sn_r=sn_r, h_gpu=h_gpu, lut8_gpu=lut8_gpu, lut4_gpu=lut4_gpu, tern5_gpu=tern5_gpu, kv_cache=caches[li], pos_offset=0)
+        cur_pos = len(ids)
+        gen_ids: List[int] = []
+        for _ in range(max_new_tokens):
+            h_last = h[:, -1:, :]
+            if post60_adp is not None:
+                dh, _ = post60_adp(h_last)
+                h_last = h_last + dh.float()
+            hn = v15.rmsn_fn(h_last, fn_w_gpu, cfg["eps"])
+            lgs = v15.apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
+            nxt = int(lgs.argmax(dim=-1).item())
+            gen_ids.append(nxt)
+            if nxt == eos_id or cur_pos + 1 >= max_ctx:
+                break
+            tok_t = torch.tensor([[nxt]], device=dev, dtype=torch.long)
+            h = (F.embedding(tok_t, emb_eff_gpu) * cfg["escale"]).float()
+            for li, lyr in enumerate(q_layers):
+                cs_r, sn_r = (cs_g, sn_g) if lyr["is_full"] else (cs_s, sn_s)
+                h = forward_v17_q_layer(h, lyr, cfg=cfg, cs_r=cs_r, sn_r=sn_r, h_gpu=h_gpu, lut8_gpu=lut8_gpu, lut4_gpu=lut4_gpu, tern5_gpu=tern5_gpu, kv_cache=caches[li], pos_offset=cur_pos)
+            cur_pos += 1
+        out_rows.append({"prompt": p, "output": tokenizer.decode(gen_ids, skip_special_tokens=False), "tokens": len(gen_ids)})
+    return out_rows
+
+
+def pack_v17_t16c(
+    q_layers: List[Dict[str, Any]],
+    final_norm_w: torch.Tensor,
+    emb_pb: np.ndarray,
+    cfg: Dict[str, Any],
+    out_path: Path,
+    *,
+    vis_norms: Sequence[Tuple[str, np.ndarray]] = (),
+    vis_mats: Sequence[Dict[str, Any]] = (),
+    ee_norm_path: Optional[Path] = None,
+    bsize: int = V17_BLOCK_SIZE,
+) -> Tuple[int, int, int]:
+    """Stream-export V17 `.t16c` (LM norms + Vision norms + EE norm + Embed + 56L LM + Vision mats) and verify."""
+    norms: List[Tuple[str, np.ndarray]] = [("model.language_model.norm.weight", final_norm_w.detach().float().cpu().numpy().astype("<f4"))]
+    for lyr in q_layers:
+        pfx = f"model.language_model.layers.{lyr['layer_idx']}"
+        norms.extend([
+            (f"{pfx}.input_layernorm.weight", lyr["g_in"].detach().float().cpu().numpy().astype("<f4")),
+            (f"{pfx}.post_attention_layernorm.weight", lyr["g_pa"].detach().float().cpu().numpy().astype("<f4")),
+            (f"{pfx}.pre_feedforward_layernorm.weight", lyr["g_pf"].detach().float().cpu().numpy().astype("<f4")),
+            (f"{pfx}.post_feedforward_layernorm.weight", lyr["g_pff"].detach().float().cpu().numpy().astype("<f4")),
+            (f"{pfx}.self_attn.q_norm.weight", lyr["g_qn"].detach().float().cpu().numpy().astype("<f4")),
+            (f"{pfx}.self_attn.k_norm.weight", lyr["g_kn"].detach().float().cpu().numpy().astype("<f4")),
+            (f"{pfx}.layer_scalar", lyr["layer_scalar"].detach().float().cpu().numpy().astype("<f4").reshape((1,))),
+        ])
+    norms.extend(vis_norms)
+    if ee_norm_path is not None and ee_norm_path.is_file():
+        from safetensors.torch import load_file as load_sf
+        ee_sd = load_sf(str(ee_norm_path))
+        if "norm.weight" in ee_sd:
+            norms.append(("early_exit_l29.norm.weight", ee_sd["norm.weight"].float().cpu().numpy().astype("<f4")))
+
+    n_lm_mats = 1 + sum(len(lyr["projs"]) for lyr in q_layers)
+    n_total_mats = n_lm_mats + len(vis_mats)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(".t16c.tmp")
+    with open(tmp_path, "wb") as fp:
+        fp.write(struct.pack("<4s5I", p3.T16C_MAGIC, p3.T16C_VERSION, p3.ARCH_FLAGS, len(norms), n_total_mats, 0))
+        pos = 24
+        for nk, arr in norms:
+            nb = nk.encode("utf-8")
+            a_f32 = np.ascontiguousarray(arr, dtype="<f4").ravel()
+            fp.write(struct.pack("<H", len(nb)))
+            fp.write(nb)
+            fp.write(struct.pack("<I", int(a_f32.size)))
+            fp.write(a_f32.tobytes())
+            pos += 2 + len(nb) + 4 + int(a_f32.size) * 4
+
+        emb_nb, emb_asym = p3.MODE_TO_T16C[6]
+        pos = p3._write_mat_record(
+            fp, pos, "model.language_model.embed_tokens.weight",
+            int(cfg["vocab_size"]), int(cfg["d_mod"]), bsize,
+            emb_nb, emb_asym, True, emb_pb, None, None,
+        )
+        for lyr in q_layers:
+            pfx = f"model.language_model.layers.{lyr['layer_idx']}"
+            for pname, prec in lyr["projs"].items():
+                nb_base, asym = p3.MODE_TO_T16C[int(prec["mode_i"])]
+                nb_out = nb_base | (p3.T16C_COLBLOCK_BIT if prec.get("is_cb", False) else 0)
+                pos = p3._write_mat_record(
+                    fp, pos, f"{pfx}.{pname}.weight",
+                    int(prec["do"]), int(prec["di"]), int(prec["bsize"]),
+                    nb_out, asym, True, prec["pbytes"], prec.get("inv_s"), prec.get("lr_tuple"),
+                )
+        for vm in vis_mats:
+            nb_base, asym = p3.MODE_TO_T16C[int(vm["mode_i"])]
+            nb_out = nb_base | (p3.T16C_COLBLOCK_BIT if vm.get("is_cb", False) else 0)
+            pos = p3._write_mat_record(
+                fp, pos, str(vm["name"]),
+                int(vm["do"]), int(vm["di"]), int(vm["bsize"]),
+                nb_out, asym, bool(vm.get("has_fwht", True)), vm["pbytes"], vm.get("inv_s"), vm.get("lr_tuple"),
+            )
+        fp.flush()
+    os.replace(tmp_path, out_path)
+    ver = sdc.verify_t16c_file(out_path)
+    return int(ver["n_norms"]), int(ver["n_mats"]), int(ver["bytes"])
+
+
+def _dequant_hf_linear_f32(lin: nn.Module, device: torch.device) -> torch.Tensor:
+    if hasattr(lin, "dequant_weight"):
+        return lin.dequant_weight().to(device=device, dtype=torch.float32)
+    return lin.weight.detach().to(device=device, dtype=torch.float32)
+
+
+class _BlockHessAccum:
+    """Memory-frugal `[n_blks, bsize, bsize]` block-diagonal Hessian + RMS + eval sample collector."""
+
+    def __init__(self, di: int, bsize: int, device: torch.device, max_eval: int = 1024) -> None:
+        self.di = int(di)
+        self.bsize = int(bsize)
+        self.n_blks = self.di // self.bsize
+        self.h_blks = torch.zeros((self.n_blks, self.bsize, self.bsize), device=device, dtype=torch.float64)
+        self.sq_sum = torch.zeros((self.di,), device=device, dtype=torch.float64)
+        self.n_tok = 0
+        self.max_eval = int(max_eval)
+        self.eval_chunks: List[torch.Tensor] = []
+        self.eval_cnt = 0
+
+    @torch.no_grad()
+    def update(self, x: torch.Tensor) -> None:
+        xf = x.reshape(-1, self.di).float()
+        self.n_tok += int(xf.shape[0])
+        self.sq_sum += (xf * xf).sum(dim=0, dtype=torch.float64)
+        xb = xf.reshape(-1, self.n_blks, self.bsize)
+        self.h_blks += torch.einsum("tbi,tbj->bij", xb, xb).to(torch.float64)
+        if self.eval_cnt < self.max_eval:
+            stride = max(1, xf.shape[0] // 32)
+            sub = xf[::stride][: max(1, self.max_eval - self.eval_cnt)].cpu().to(torch.float16)
+            self.eval_chunks.append(sub)
+            self.eval_cnt += int(sub.shape[0])
+
+    def finalize(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        denom = float(max(1, self.n_tok))
+        h_f32 = (self.h_blks / denom).float()
+        x_rms = torch.sqrt((self.sq_sum / denom).clamp(min=1e-8)).float()
+        x_eval = torch.cat(self.eval_chunks, dim=0) if self.eval_chunks else torch.zeros((1, self.di), dtype=torch.float16)
+        return h_f32, x_rms, x_eval
+
+
+@torch.no_grad()
+def _collect_v17_stage0_cache(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    layers: nn.ModuleList,
+    softcap: Optional[float],
+    *,
+    topk: int = 64,
+    batch_size: int = 2,
+    device: torch.device = torch.device("cuda"),
+    already_softcapped: bool = False,
+) -> Dict[str, torch.Tensor]:
+    """Capture 60L teacher `h_29`, `h_59`, `topk_idx`, `topk_prob`, and `top1` in low-VRAM micro-batches."""
+    captured: Dict[int, torch.Tensor] = {}
+
+    def _mk(idx: int):
+        def _hk(_m, _inp, out):
+            hs = out[0] if isinstance(out, tuple) else out
+            captured[idx] = hs.detach().to(torch.bfloat16).cpu()
+        return _hk
+
+    h29_hk = layers[29].register_forward_hook(_mk(29))
+    h59_hk = layers[len(layers) - 1].register_forward_hook(_mk(59))
+    h29_l, h59_l, ti_l, tp_l, t1_l = [], [], [], [], []
+    try:
+        for b0 in range(0, int(input_ids.shape[0]), batch_size):
+            b1 = min(b0 + batch_size, int(input_ids.shape[0]))
+            xb = input_ids[b0:b1].to(device, dtype=torch.long)
+            out = model(input_ids=xb, use_cache=False)
+            lgs = out.logits.detach().float()
+            del out
+            if not already_softcapped:
+                lgs = v15.apply_softcap(lgs, softcap)
+            probs = F.softmax(lgs, dim=-1)
+            tv, ti = torch.topk(probs, k=topk, dim=-1)
+            tv = tv / tv.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+            h29_l.append(captured[29])
+            h59_l.append(captured[59])
+            ti_l.append(ti.cpu().to(torch.int32))
+            tp_l.append(tv.cpu().to(torch.float16))
+            t1_l.append(ti[..., 0].cpu().to(torch.int32))
+            captured.clear()
+    finally:
+        h29_hk.remove()
+        h59_hk.remove()
+    return {
+        "input_ids": input_ids.cpu().to(torch.int32),
+        "h_29": torch.cat(h29_l, dim=0),
+        "h_59": torch.cat(h59_l, dim=0),
+        "topk_idx": torch.cat(ti_l, dim=0),
+        "topk_prob": torch.cat(tp_l, dim=0),
+        "top1": torch.cat(t1_l, dim=0),
+    }
+
+
+@torch.no_grad()
+def _replay_v17_hidden(
+    q_layers: List[Dict[str, Any]],
+    emb_eff_gpu: torch.Tensor,
+    input_ids: torch.Tensor,
+    cfg: Dict[str, Any],
+    h_gpu: torch.Tensor,
+    lut8_gpu: torch.Tensor,
+    lut4_gpu: torch.Tensor,
+    tern5_gpu: torch.Tensor,
+    batch_size: int = 4,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Replay all 56 quantized V17 layers and return `(h_29_bf16_cpu, h_59_bf16_cpu)`."""
+    dev = emb_eff_gpu.device
+    n_seq, sv = int(input_ids.shape[0]), int(input_ids.shape[1])
+    cs_s, sn_s = v15.make_rope_tables(sv, cfg["theta_l"], int(round(cfg["hd_s"] * cfg["part_l"])), cfg["hd_s"], dev)
+    cs_g, sn_g = v15.make_rope_tables(sv, cfg["theta_g"], int(round(cfg["hd_f"] * cfg["part_g"])), cfg["hd_f"], dev)
+    h29_out = torch.empty((n_seq, sv, int(cfg["d_mod"])), dtype=torch.bfloat16, device="cpu")
+    h59_out = torch.empty((n_seq, sv, int(cfg["d_mod"])), dtype=torch.bfloat16, device="cpu")
+    for b0 in range(0, n_seq, batch_size):
+        b1 = min(b0 + batch_size, n_seq)
+        xb = input_ids[b0:b1].to(dev, dtype=torch.long)
+        h = (F.embedding(xb, emb_eff_gpu) * cfg["escale"]).float()
+        for lyr in q_layers:
+            cs_r, sn_r = (cs_g, sn_g) if lyr["is_full"] else (cs_s, sn_s)
+            h = forward_v17_q_layer(h, lyr, cfg=cfg, cs_r=cs_r, sn_r=sn_r, h_gpu=h_gpu, lut8_gpu=lut8_gpu, lut4_gpu=lut4_gpu, tern5_gpu=tern5_gpu)
+            if int(lyr["layer_idx"]) == 29:
+                h29_out[b0:b1].copy_(h.to(torch.bfloat16).cpu())
+        h59_out[b0:b1].copy_(h.to(torch.bfloat16).cpu())
+    return h29_out, h59_out
+
+
+def _train_accept_only_post60_c8db(
+    h59_tr: torch.Tensor,
+    h59_va: torch.Tensor,
+    train_data: Dict[str, torch.Tensor],
+    val_data: Dict[str, torch.Tensor],
+    emb_eff_gpu: torch.Tensor,
+    fn_w_gpu: torch.Tensor,
+    cfg: Dict[str, Any],
+    steps: int,
+    device: torch.device,
+) -> Tuple[Optional[v16.V16GlyphGapAdapter], Dict[str, Any]]:
+    """Train `post_cell60` C8DB adapter on quantized `h_59`; accept ONLY if `val_nll` strictly improves."""
+    d_mod = int(cfg["d_mod"])
+    vocab_sz = int(cfg["vocab_size"])
+
+    @torch.no_grad()
+    def _eval_h59(adp: Optional[nn.Module]) -> Dict[str, float]:
+        ce_s = 0.0
+        tc = 0
+        ag = 0
+        iv = val_data["input_ids"]
+        t1 = val_data["top1"]
+        for b0 in range(0, int(iv.shape[0]), 4):
+            b1 = min(b0 + 4, int(iv.shape[0]))
+            hb = h59_va[b0:b1].to(device, dtype=torch.float32)
+            if adp is not None:
+                dh, _ = adp(hb)
+                hb = hb + dh.float()
+            hn = v15.rmsn_fn(hb, fn_w_gpu, cfg["eps"])
+            lgs = v15.apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
+            ag += int((lgs.argmax(dim=-1) == t1[b0:b1].to(device)).sum().item())
+            ce_s += float(F.cross_entropy(lgs[:, :-1].reshape(-1, vocab_sz), iv[b0:b1, 1:].to(device, dtype=torch.long).reshape(-1), reduction="sum").item())
+            tc += int((b1 - b0) * (iv.shape[1] - 1))
+        nll = ce_s / max(1, tc)
+        return {"val_nll": round(nll, 4), "val_ppl": round(math.exp(min(20.0, nll)), 3), "val_top1_agree": round(ag / max(1, int(iv.numel())), 4)}
+
+    base_ev = _eval_h59(None)
+    adp = v16.V16GlyphGapAdapter(d_mod, rank=96, n_experts=16, top_k=2, c8_name="model.language_model.post_cell60").to(device)
+    adp.init_spherical_kmeans(h59_tr[: min(32, h59_tr.shape[0])].reshape(-1, d_mod)[::4])
+    opt = torch.optim.AdamW(adp.parameters(), lr=8e-4, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=8e-5)
+
+    n_tr = int(h59_tr.shape[0])
+    for step in range(1, steps + 1):
+        opt.zero_grad()
+        idx = torch.randint(0, n_tr, (4,))
+        hb = h59_tr[idx].to(device, dtype=torch.float32)
+        tk_i = train_data["topk_idx"][idx].to(device, dtype=torch.long)
+        tk_p = train_data["topk_prob"][idx].to(device, dtype=torch.float32)
+        t1_b = train_data["top1"][idx].to(device, dtype=torch.long)
+        dh, lb = adp(hb)
+        hn = v15.rmsn_fn(hb + dh.float(), fn_w_gpu, cfg["eps"])
+        lgs = v15.apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
+        kl = v15.compute_topk_kl_with_tail(lgs, tk_i, tk_p, softcap=None, temp=1.5)
+        ce = F.cross_entropy(lgs.reshape(-1, vocab_sz), t1_b.reshape(-1))
+        loss = kl + 0.15 * ce + 0.01 * lb
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(adp.parameters(), 1.0)
+        opt.step()
+        sched.step()
+        if step == 1 or step % max(1, steps // 4) == 0 or step == steps:
+            print(f"[V17 post_cell60] step={step}/{steps} kl={kl.item():.4f} ce={ce.item():.4f}", flush=True)
+
+    adp.eval()
+    post_ev = _eval_h59(adp)
+    accepted = post_ev["val_nll"] < base_ev["val_nll"]
+    print(f"[V17 post_cell60 Gate] base={base_ev} post={post_ev} accepted={accepted}", flush=True)
+    return (adp if accepted else None), {"base": base_ev, "post": post_ev, "accepted": accepted}
+
+
+def _quantize_v17_layer_sequential(
+    li: int,
+    hf_layer: nn.Module,
+    X_cur: torch.Tensor,
+    cfg: Dict[str, Any],
+    cs_r: torch.Tensor,
+    sn_r: torch.Tensor,
+    h_gpu: torch.Tensor,
+    lut8_gpu: torch.Tensor,
+    lut4_gpu: torch.Tensor,
+    tern5_gpu: torch.Tensor,
+    device: torch.device,
+    bsize: int = V17_BLOCK_SIZE,
+    batch_size: int = 4,
+) -> Tuple[Dict[str, Any], torch.Tensor, Dict[str, Any]]:
+    """Error-compensated sequential Cholesky Block-GPTQ for one intact V17 layer (`VQ8`/`VQ4`/`5-trit`)."""
+    t0 = time.time()
+    is_f = cfg["layer_types"][li] == "full_attention"
+    nh = int(cfg["nh"])
+    nkv = int(cfg["nkv_f"] if is_f else cfg["nkv_s"])
+    hd = int(cfg["hd_f"] if is_f else cfg["hd_s"])
+    rot_d = int(round(hd * (cfg["part_g"] if is_f else cfg["part_l"])))
+    rep = nh // nkv
+    eps = float(cfg["eps"])
+    win = int(cfg["window"])
+    n_seq, sv, d_mod = int(X_cur.shape[0]), int(X_cur.shape[1]), int(X_cur.shape[2])
+    ff = int(cfg["ff"])
+
+    g_in = hf_layer.input_layernorm.weight.detach().float().cpu()
+    g_pa = hf_layer.post_attention_layernorm.weight.detach().float().cpu()
+    g_pf = hf_layer.pre_feedforward_layernorm.weight.detach().float().cpu()
+    g_pff = hf_layer.post_feedforward_layernorm.weight.detach().float().cpu()
+    g_qn = hf_layer.self_attn.q_norm.weight.detach().float().cpu()
+    g_kn = hf_layer.self_attn.k_norm.weight.detach().float().cpu()
+    ls_t = getattr(hf_layer, "layer_scalar", None)
+    layer_scalar = ls_t.detach().float().cpu().reshape((1,)) if ls_t is not None else torch.ones((1,), dtype=torch.float32)
+
+    g_in_d, g_pa_d, g_pf_d, g_pff_d = g_in.to(device), g_pa.to(device), g_pf.to(device), g_pff.to(device)
+    g_qn_d, g_kn_d, ls_d = g_qn.to(device), g_kn.to(device), layer_scalar.to(device)
+
+    def _q_one(pname: str, w_f32: torch.Tensor, h_blks: torch.Tensor, x_rms: torch.Tensor, x_eval: torch.Tensor) -> Tuple[Dict[str, Any], torch.Tensor]:
+        mode_i, bs_p, lr_rk, is_cb = get_v17_proj_spec(li, pname, bsize=bsize)
+        if mode_i in (7, 8):
+            return quantize_vq_gptq_gpu(w_f32, x_rms, mode_i, h_blks, h_gpu, bsize=bs_p, lr_rank=lr_rk, x_eval=x_eval, is_cb=is_cb)
+        return quantize_tern5_gptq_gpu(w_f32, x_rms, h_blks, h_gpu, bsize=bs_p, lr_rank=lr_rk, x_eval=x_eval, is_cb=is_cb)
+
+    projs: Dict[str, Dict[str, Any]] = {}
+    # 1) Attention Q/K/V Hessian accumulation from quantized X_cur
+    acc_att = _BlockHessAccum(d_mod, bsize, device)
+    for b0 in range(0, n_seq, batch_size):
+        b1 = min(b0 + batch_size, n_seq)
+        xn = v15.rmsn_fn(X_cur[b0:b1].to(device, dtype=torch.float32), g_in_d, eps)
+        acc_att.update(xn)
+    h_att, rms_att, xe_att = acc_att.finalize()
+    del acc_att
+
+    rec_q, wq_eff = _q_one("self_attn.q_proj", _dequant_hf_linear_f32(hf_layer.self_attn.q_proj, device), h_att, rms_att, xe_att)
+    projs["self_attn.q_proj"] = rec_q
+    rec_k, wk_eff = _q_one("self_attn.k_proj", _dequant_hf_linear_f32(hf_layer.self_attn.k_proj, device), h_att, rms_att, xe_att)
+    projs["self_attn.k_proj"] = rec_k
+    wv_eff = None
+    if not (is_f and cfg["k_eq_v"]):
+        rec_v, wv_eff = _q_one("self_attn.v_proj", _dequant_hf_linear_f32(hf_layer.self_attn.v_proj, device), h_att, rms_att, xe_att)
+        projs["self_attn.v_proj"] = rec_v
+    del h_att, rms_att, xe_att
+
+    # 2) Compute quantized attention context -> O_proj Hessian & quantization
+    q_dim = nh * hd
+    acc_o = _BlockHessAccum(q_dim, bsize, device)
+    ctx_cpu = torch.empty((n_seq, sv, q_dim), dtype=torch.float16, device="cpu")
+    sw_mask = None
+    if not is_f and sv > win:
+        qp = torch.arange(sv, device=device)[:, None]
+        kp = torch.arange(sv, device=device)[None, :]
+        sw_mask = (qp >= kp) & ((qp - kp) < win)
+    for b0 in range(0, n_seq, batch_size):
+        b1 = min(b0 + batch_size, n_seq)
+        xn = v15.rmsn_fn(X_cur[b0:b1].to(device, dtype=torch.float32), g_in_d, eps)
+        q_l = F.linear(xn, wq_eff)
+        k_l = F.linear(xn, wk_eff)
+        q = v15.apply_rope_tensor(v15.rmsn_fn(q_l.view(b1 - b0, sv, nh, hd), g_qn_d, eps), cs_r[:sv], sn_r[:sv], rot_d, hd).transpose(1, 2)
+        k = v15.apply_rope_tensor(v15.rmsn_fn(k_l.view(b1 - b0, sv, nkv, hd), g_kn_d, eps), cs_r[:sv], sn_r[:sv], rot_d, hd).transpose(1, 2)
+        if is_f and cfg["k_eq_v"]:
+            v = v15.rmsn_fn(k_l.view(b1 - b0, sv, nkv, hd), None, eps).transpose(1, 2)
+        else:
+            v = v15.rmsn_fn(F.linear(xn, wv_eff).view(b1 - b0, sv, nkv, hd), None, eps).transpose(1, 2)
+        if sw_mask is not None:
+            ctx = F.scaled_dot_product_attention(q, k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1), attn_mask=sw_mask, scale=1.0)
+        else:
+            ctx = F.scaled_dot_product_attention(q, k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1), is_causal=True, scale=1.0)
+        ctx_f = ctx.transpose(1, 2).contiguous().view(b1 - b0, sv, q_dim)
+        acc_o.update(ctx_f)
+        ctx_cpu[b0:b1].copy_(ctx_f.to(torch.float16).cpu())
+    del wq_eff, wk_eff, wv_eff
+    h_o, rms_o, xe_o = acc_o.finalize()
+    del acc_o
+    rec_o, wo_eff = _q_one("self_attn.o_proj", _dequant_hf_linear_f32(hf_layer.self_attn.o_proj, device), h_o, rms_o, xe_o)
+    projs["self_attn.o_proj"] = rec_o
+    del h_o, rms_o, xe_o
+
+    # 3) Compute post-attention residual xm, MLP input xf, and exact GeGLU energy for pi_l clustering
+    xm_cpu = torch.empty_like(X_cur)
+    acc_mlp = _BlockHessAccum(d_mod, bsize, device)
+    wg_raw = _dequant_hf_linear_f32(hf_layer.mlp.gate_proj, device)
+    wu_raw = _dequant_hf_linear_f32(hf_layer.mlp.up_proj, device)
+    act_seq_energy = np.zeros((n_seq, ff), dtype=np.float32)
+    for b0 in range(0, n_seq, batch_size):
+        b1 = min(b0 + batch_size, n_seq)
+        xb = X_cur[b0:b1].to(device, dtype=torch.float32)
+        o_out = F.linear(ctx_cpu[b0:b1].to(device, dtype=torch.float32), wo_eff)
+        xm = xb + v15.rmsn_fn(o_out, g_pa_d, eps)
+        xm_cpu[b0:b1].copy_(xm.to(torch.float16).cpu())
+        xf = v15.rmsn_fn(xm, g_pf_d, eps)
+        acc_mlp.update(xf)
+        act_t = F.gelu(F.linear(xf, wg_raw), approximate="tanh") * F.linear(xf, wu_raw)
+        act_seq_energy[b0:b1] = act_t.pow(2).mean(dim=1).cpu().numpy()
+    del wo_eff, ctx_cpu
+    h_mlp, rms_mlp, xe_mlp = acc_mlp.finalize()
+    del acc_mlp
+
+    pi_l = compute_mlp_geglu_perm(act_seq_energy, bsize=bsize)
+    pi_t = torch.from_numpy(pi_l).to(device=device, dtype=torch.long)
+    wg_perm = wg_raw.index_select(0, pi_t)
+    wu_perm = wu_raw.index_select(0, pi_t)
+    del wg_raw, wu_raw
+
+    rec_g, wg_eff = _q_one("mlp.gate_proj", wg_perm, h_mlp, rms_mlp, xe_mlp)
+    projs["mlp.gate_proj"] = rec_g
+    del wg_perm
+    rec_u, wu_eff = _q_one("mlp.up_proj", wu_perm, h_mlp, rms_mlp, xe_mlp)
+    projs["mlp.up_proj"] = rec_u
+    del wu_perm, h_mlp, rms_mlp, xe_mlp
+
+    # 4) Quantized GeGLU activations -> Down_proj Hessian, quantization & propagated X_nxt
+    acc_dn = _BlockHessAccum(ff, bsize, device)
+    for b0 in range(0, n_seq, batch_size):
+        b1 = min(b0 + batch_size, n_seq)
+        xf = v15.rmsn_fn(xm_cpu[b0:b1].to(device, dtype=torch.float32), g_pf_d, eps)
+        act_q = F.gelu(F.linear(xf, wg_eff), approximate="tanh") * F.linear(xf, wu_eff)
+        acc_dn.update(act_q)
+    h_dn, rms_dn, xe_dn = acc_dn.finalize()
+    del acc_dn
+    wd_perm = _dequant_hf_linear_f32(hf_layer.mlp.down_proj, device).index_select(1, pi_t)
+    rec_d, wd_eff = _q_one("mlp.down_proj", wd_perm, h_dn, rms_dn, xe_dn)
+    projs["mlp.down_proj"] = rec_d
+    del wd_perm, h_dn, rms_dn, xe_dn
+
+    X_nxt = torch.empty_like(X_cur)
+    for b0 in range(0, n_seq, batch_size):
+        b1 = min(b0 + batch_size, n_seq)
+        xm = xm_cpu[b0:b1].to(device, dtype=torch.float32)
+        xf = v15.rmsn_fn(xm, g_pf_d, eps)
+        act_q = F.gelu(F.linear(xf, wg_eff), approximate="tanh") * F.linear(xf, wu_eff)
+        d_out = F.linear(act_q, wd_eff)
+        X_nxt[b0:b1].copy_(((xm + v15.rmsn_fn(d_out, g_pff_d, eps)) * ls_d).to(torch.float16).cpu())
+    del wg_eff, wu_eff, wd_eff, xm_cpu, pi_t
+    torch.cuda.empty_cache()
+
+    lyr_rec = {
+        "layer_idx": li, "is_full": is_f,
+        "g_in": g_in, "g_pa": g_pa, "g_pf": g_pf, "g_pff": g_pff,
+        "g_qn": g_qn, "g_kn": g_kn, "layer_scalar": layer_scalar,
+        "projs": projs,
+    }
+    stats = {"layer": li, "elapsed_s": round(time.time() - t0, 2), "modes": {k: v["mode_i"] for k, v in projs.items()}}
+    return lyr_rec, X_nxt, stats
+
+
+def run_v17_pipeline(args: argparse.Namespace) -> int:
+    t0_all = time.time()
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    drive_dir = Path(args.drive_dir) if args.drive_dir else None
+    if drive_dir is not None:
+        drive_dir.mkdir(parents=True, exist_ok=True)
+
+    device = torch.device("cuda")
+    torch.manual_seed(args.seed)
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    gpu_name = torch.cuda.get_device_name(0)
+    teacher_id, backend = v14.select_runtime_profile(args.teacher_model, args.backend, vram_gb)
+    mem_kb = int([l.split()[1] for l in Path("/proc/meminfo").read_text().splitlines() if l.startswith("MemTotal:")][0])
+    sys_ram_gb = mem_kb / (1024**2)
+    budget = compute_v17_byte_budget()
+    print(
+        f"[V17] GPU={gpu_name} ({vram_gb:.2f} GiB) | RAM={sys_ram_gb:.1f} GiB | "
+        f"Intact=56L Null={V17_NULL_LAYERS} | Budget={budget['text_gib']:.4f} GiB text / {budget['total_gib']:.4f} GiB full",
+        flush=True,
+    )
+
+    patched_w4 = v15.patch_fast_w4a16_dequant()
+    hf_model, tok, active_backend = v14.load_teacher_model_and_tokenizer(teacher_id, backend, device=device)
+    cfg = v15.extract_text_cfg(hf_model)
+    hf_layers, embed_tokens, lm_head, softcap = v14._find_lm_components(hf_model)
+    cfg["softcap"] = softcap
+    assert len(hf_layers) == cfg["n_layers"]
+
+    probe_ids = tok.encode(v15.format_gemma4_chat_prompt("What is 2 + 2?"), add_special_tokens=True)
+    print(f"[V17 Chat Template Check] len={len(probe_ids)} tail_ids={probe_ids[-8:]}", flush=True)
+
+    train_ids, val_ids, corpus_stats = v15._build_decontaminated_v15_corpus(tok, total_seqs=args.calib_seqs, seq_len=args.seq_len, seed=args.seed)
+    parity_cos, hf_already_capped = v16.verify_v16_math_parity(hf_model, train_ids, cfg, device)
+    print(f"[V17 Parity Check L0..L5 vs HF] cosine={parity_cos:.6f} hf_already_capped={hf_already_capped}", flush=True)
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    cache_p = out_dir / "v17_stage0_cache.pt"
+    cache_sig = {
+        "revision": V17_REVISION, "teacher_id": str(teacher_id), "calib_seqs": int(args.calib_seqs),
+        "seq_len": int(args.seq_len), "seed": int(args.seed),
+        "n_train": int(train_ids.shape[0]), "n_val": int(val_ids.shape[0]),
+        "hf_already_capped": hf_already_capped,
+    }
+    train_data = val_data = None
+    if cache_p.exists():
+        try:
+            ck = torch.load(cache_p, map_location="cpu", weights_only=False)
+            if ck.get("sig") == cache_sig and torch.equal(ck["train_data"]["input_ids"], train_ids) and torch.equal(ck["val_data"]["input_ids"], val_ids):
+                train_data, val_data = ck["train_data"], ck["val_data"]
+                print(f"[V17 Stage 0] Loaded cached teacher states from {cache_p}", flush=True)
+            del ck
+        except Exception as exc:
+            print(f"[V17 Stage 0 Cache Miss] {exc}", flush=True)
+    if train_data is None or val_data is None:
+        print(f"[V17 Stage 0] Capturing 60L teacher states (train={train_ids.shape[0]}, val={val_ids.shape[0]}, chunked_w4={patched_w4})...", flush=True)
+        train_data = _collect_v17_stage0_cache(hf_model, train_ids, hf_layers, softcap, topk=64, batch_size=2, device=device, already_softcapped=hf_already_capped)
+        val_data = _collect_v17_stage0_cache(hf_model, val_ids, hf_layers, softcap, topk=64, batch_size=2, device=device, already_softcapped=hf_already_capped)
+        tmp_c = out_dir / ".v17_stage0_cache.pt.tmp"
+        torch.save({"sig": cache_sig, "train_data": train_data, "val_data": val_data}, tmp_c)
+        os.replace(tmp_c, cache_p)
+        print(f"[V17 Stage 0] Saved teacher cache -> {cache_p}", flush=True)
+
+    # Extract final norm & embed weights before Stage 1
+    lm_root = hf_model.model.language_model if hasattr(hf_model, "model") and hasattr(hf_model.model, "language_model") else hf_model
+    norm_mod = getattr(lm_root, "norm", None) or getattr(hf_model, "norm", None)
+    assert norm_mod is not None
+    final_norm_cpu = norm_mod.weight.detach().float().cpu()
+    embed_w_cpu = embed_tokens.weight.detach().cpu()
+
+    lib_fq = v90._compile_fast_quant(out_dir / "libfast_quant.so")
+    h_gpu = torch.from_numpy(pa.make_sylvester_hadamard(V17_BLOCK_SIZE)).to(device=device, dtype=torch.float32)
+    lut8_gpu = torch.from_numpy(vqc.VQ8_HALF_LUT).to(device=device, dtype=torch.float32)
+    lut4_gpu = torch.from_numpy(vqc.VQ4_HALF_LUT).to(device=device, dtype=torch.float32)
+    tern5_gpu = torch.from_numpy(TERN5_LUT_NP).to(device=device, dtype=torch.float32)
+
+    # Stage 1a: Pack 27L Vision Tower + Embed_Vision (3b_gauss, bsize=64)
+    vis_norms: List[Tuple[str, np.ndarray]] = []
+    vis_mats: List[Dict[str, Any]] = []
+    vis_metrics: Dict[str, Any] = {"skipped": True}
+    if not args.skip_vision:
+        vis_norms, vis_mats, vis_metrics = pack_vision_tower_3b_gauss(teacher_id, lib_fq, device)
+
+    # Stage 1b: Pack Tied Embed Tokens (3b_gauss, bsize=256)
+    print("[V17 Stage 1] Packing embed_tokens (3b_gauss, bsize=256)...", flush=True)
+    emb_pb, emb_eff_cpu = pack_embed_3b_gauss(embed_w_cpu, V17_BLOCK_SIZE, h_gpu, lib_fq, device)
+    del embed_w_cpu
+    gc.collect()
+
+    # Stage 1c: Sequential 56-layer Lattice-VQ / 5-trit Cholesky Block-GPTQ (deleting hf_layers[l] as we go)
+    print(f"[V17 Stage 1] Starting 56-layer sequential Cholesky Block-GPTQ (train_seqs={train_ids.shape[0]}, seq_len={args.seq_len})...", flush=True)
+    X_cur = (F.embedding(train_ids.long(), emb_eff_cpu.float()) * cfg["escale"]).to(torch.float16)
+    cs_s, sn_s = v15.make_rope_tables(args.seq_len, cfg["theta_l"], int(round(cfg["hd_s"] * cfg["part_l"])), cfg["hd_s"], device)
+    cs_g, sn_g = v15.make_rope_tables(args.seq_len, cfg["theta_g"], int(round(cfg["hd_f"] * cfg["part_g"])), cfg["hd_f"], device)
+    q_layers: List[Dict[str, Any]] = []
+    layer_logs: List[Dict[str, Any]] = []
+    t1_start = time.time()
+    for li in range(int(cfg["n_layers"])):
+        if li in V17_NULL_SET:
+            hf_layers[li] = None
+            gc.collect()
+            torch.cuda.empty_cache()
+            print(f"[V17 Stage 1] L{li:02d} NULL BYPASS (skipped, freed)", flush=True)
+            continue
+        is_f = cfg["layer_types"][li] == "full_attention"
+        cs_r, sn_r = (cs_g, sn_g) if is_f else (cs_s, sn_s)
+        lyr_rec, X_cur, st = _quantize_v17_layer_sequential(
+            li, hf_layers[li], X_cur, cfg, cs_r, sn_r, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, device, bsize=V17_BLOCK_SIZE,
+        )
+        q_layers.append(lyr_rec)
+        layer_logs.append(st)
+        hf_layers[li] = None
+        gc.collect()
+        torch.cuda.empty_cache()
+        if li == 0 or li % 5 == 0 or li == 59:
+            vram_now = torch.cuda.memory_allocated() / (1024**3)
+            print(f"[V17 Stage 1] L{li:02d}/59 done ({st['elapsed_s']}s) | q_layers={len(q_layers)}/56 | vram={vram_now:.2f} GiB", flush=True)
+
+    del hf_model, hf_layers, embed_tokens, lm_head, lm_root, X_cur
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    emb_eff_gpu = emb_eff_cpu.to(device=device, dtype=torch.bfloat16)
+    del emb_eff_cpu
+    fn_w_gpu = final_norm_cpu.to(device=device, dtype=torch.float32)
+
+    # Gate 1: Quantitative Val + Live KV-Cached Greedy Generation across 6 Unseen + 2 Complex Prompts
+    g1_val = evaluate_v17_val(q_layers, emb_eff_gpu, fn_w_gpu, val_data, cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu)
+    all_prompts = list(v15.UNSEEN_EVAL_PROMPTS) + list(v16.COMPLEX_EVAL_PROMPTS)
+    g1_samples = greedy_generate_v17_kv(q_layers, emb_eff_gpu, fn_w_gpu, cfg, tok, all_prompts, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, max_new_tokens=28)
+    print(f"[V17 Gate 1 Val] {g1_val} (stage1_s={round(time.time() - t1_start, 1)})", flush=True)
+    for s in g1_samples:
+        print(f"  [Gate 1] Q: {s['prompt']!r} -> A: {s['output']!r}", flush=True)
+    uniq_g1 = {s["output"].strip() for s in g1_samples}
+    if g1_val["val_ppl"] > 25.0 or len(uniq_g1) <= 1:
+        raise RuntimeError(f"[V17 Gate 1 FAIL-CLOSED] val_ppl={g1_val['val_ppl']} uniq={len(uniq_g1)}")
+
+    # Stage 2: Quantized Replay -> Accept-Only post_cell60 C8DB + Quantized EarlyExit L29 + Final Export
+    print("[V17 Stage 2] Replaying quantized 56L stack for post_cell60 & EarlyExit L29...", flush=True)
+    h29_tr, h59_tr = _replay_v17_hidden(q_layers, emb_eff_gpu, train_data["input_ids"], cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu)
+    h29_va, h59_va = _replay_v17_hidden(q_layers, emb_eff_gpu, val_data["input_ids"], cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu)
+
+    post60_adp, post60_rpt = _train_accept_only_post60_c8db(
+        h59_tr, h59_va, train_data, val_data, emb_eff_gpu, fn_w_gpu, cfg, steps=args.post60_steps, device=device,
+    )
+    exported_files: List[str] = []
+    if post60_adp is not None:
+        c8_path = out_dir / "gemma4_31b_v17_post60.c8d"
+        c8_ent = post60_adp.export_c8db_entry(domain="general")
+        c8d.write_c8db_file(c8_path, [], [c8_ent])
+        _, ver_c8 = c8d.read_c8db_file(c8_path)
+        assert "model.language_model.post_cell60" in ver_c8
+        exported_files.append(c8_path.name)
+        g2_samples = greedy_generate_v17_kv(q_layers, emb_eff_gpu, fn_w_gpu, cfg, tok, all_prompts, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, max_new_tokens=28, post60_adp=post60_adp)
+    else:
+        g2_samples = g1_samples
+
+    # Quantized-Manifold EarlyExit L29 (aligned to quantized V17 top-64 logits)
+    @torch.no_grad()
+    def _mk_ee_split(ids_s: torch.Tensor, h29_s: torch.Tensor, h59_s: torch.Tensor) -> Dict[str, torch.Tensor]:
+        ti_l, tp_l, t1_l = [], [], []
+        for b0 in range(0, int(ids_s.shape[0]), 4):
+            b1 = min(b0 + 4, int(ids_s.shape[0]))
+            hb = h59_s[b0:b1].to(device, dtype=torch.float32)
+            if post60_adp is not None:
+                dh, _ = post60_adp(hb)
+                hb = hb + dh.float()
+            hn = v15.rmsn_fn(hb, fn_w_gpu, cfg["eps"])
+            lgs = v15.apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
+            pr = F.softmax(lgs, dim=-1)
+            tv, ti = torch.topk(pr, k=64, dim=-1)
+            tv = tv / tv.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+            ti_l.append(ti.cpu().to(torch.int32))
+            tp_l.append(tv.cpu().to(torch.float16))
+            t1_l.append(ti[..., 0].cpu().to(torch.int32))
+        return {"input_ids": ids_s, "h_29": h29_s, "topk_idx": torch.cat(ti_l, 0), "topk_prob": torch.cat(tp_l, 0), "top1": torch.cat(t1_l, 0)}
+
+    ee_tr = _mk_ee_split(train_data["input_ids"], h29_tr, h59_tr)
+    ee_va = _mk_ee_split(val_data["input_ids"], h29_va, h59_va)
+    ee_rpt = v14.train_early_exit_l29(ee_tr, ee_va, emb_eff_gpu, softcap, out_dir, steps=args.ee_steps, device=device)
+    ee_bundle_p = out_dir / "v17_early_exit_l29_bundle.safetensors"
+    ee_bytes = v15.export_v15_earlyexit_bundle(out_dir / "early_exit_l29_classifier.pt", ee_bundle_p)
+    exported_files.append(ee_bundle_p.name)
+
+    t16c_p = out_dir / "gemma4_31b_v17_lattice_glyph.t16c"
+    ee_norm_p = out_dir / "early_exit_l29_norm.safetensors"
+    n_norms, n_mats, t16c_bytes = pack_v17_t16c(
+        q_layers, final_norm_cpu, emb_pb, cfg, t16c_p,
+        vis_norms=vis_norms, vis_mats=vis_mats,
+        ee_norm_path=ee_norm_p if ee_norm_p.is_file() else None,
+        bsize=V17_BLOCK_SIZE,
+    )
+    exported_files.append(t16c_p.name)
+
+    report = {
+        "revision": V17_REVISION, "gpu": gpu_name, "vram_gib": round(vram_gb, 2), "sys_ram_gib": round(sys_ram_gb, 1),
+        "teacher_id": teacher_id, "backend": active_backend,
+        "codebooks_sha256": vqc.VQ_CODEBOOKS_SHA256,
+        "null_layers": list(V17_NULL_LAYERS), "intact_layers": len(q_layers),
+        "parity_l0_l5_cos": round(parity_cos, 6), "hf_already_capped": hf_already_capped,
+        "corpus": corpus_stats, "vision": vis_metrics, "budget_est": budget,
+        "t16c": {"file": t16c_p.name, "bytes": t16c_bytes, "gib": round(t16c_bytes / (1024**3), 4), "n_norms": n_norms, "n_mats": n_mats},
+        "gate1_val": g1_val, "gate1_samples": g1_samples,
+        "post60_c8db": post60_rpt, "gate2_samples": g2_samples,
+        "early_exit_l29": ee_rpt, "early_exit_bundle_bytes": ee_bytes,
+        "elapsed_s": round(time.time() - t0_all, 1),
+    }
+    rpt_p = out_dir / "v17_report.json"
+    rpt_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    exported_files.append(rpt_p.name)
+
+    sha_p = out_dir / "SHA256SUMS_V17.txt"
+    v14.write_sha256_manifest(out_dir, exported_files, sha_p)
+    exported_files.append(sha_p.name)
+    print(f"[V17 Export] {t16c_p.name}: {t16c_bytes / (1024**3):.4f} GiB ({n_norms} norms, {n_mats} mats) | total={report['elapsed_s']}s", flush=True)
+
+    if drive_dir is not None:
+        v14.atomic_sync_dir(out_dir, drive_dir, exported_files)
+        print(f"[V17 Drive Sync] Synced {len(exported_files)} files -> {drive_dir}", flush=True)
+
+    if os.environ.get("COLAB_AUTO_UNASSIGN", "0") == "1":
+        try:
+            from google.colab import runtime
+            runtime.unassign()
+        except Exception as exc:
+            print(f"[V17 Unassign Skip] {exc}", flush=True)
+    return 0
+
+
+def _selftest() -> int:
+    """Mandatory 6-gate V17 Lattice Glyph-Core verification battery."""
+    print("[V17 SELFTEST] Running 6-gate self-verification battery...", flush=True)
+    failures = 0
+    torch.manual_seed(2026)
+    dev = torch.device("cpu")
+    bsize = 64
+    h64 = torch.from_numpy(pa.make_sylvester_hadamard(bsize)).float()
+    lut8 = torch.from_numpy(vqc.VQ8_HALF_LUT).float()
+    lut4 = torch.from_numpy(vqc.VQ4_HALF_LUT).float()
+    t5lut = torch.from_numpy(TERN5_LUT_NP).float()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+
+        # Gate 1: Codebook SHA-256 + Gaussian SQNR (VQ8 >= 4.85 dB, VQ4 >= 10.0 dB)
+        try:
+            assert vqc.verify_codebooks_sha256(), "VQ codebooks SHA-256 mismatch!"
+            g8 = torch.randn((4096, 8))
+            d8 = g8 @ lut8.T
+            i8 = (2.0 * d8.abs() - (lut8 * lut8).sum(1)).argmax(dim=-1)
+            q8 = torch.where(d8.gather(1, i8[:, None]).squeeze(1) < 0, -1.0, 1.0)[:, None] * lut8[i8]
+            sqnr8 = 10.0 * math.log10(float((g8 * g8).sum() / (g8 - q8).pow(2).sum()))
+            g4 = torch.randn((4096, 4))
+            d4 = g4 @ lut4.T
+            i4 = (2.0 * d4.abs() - (lut4 * lut4).sum(1)).argmax(dim=-1)
+            q4 = torch.where(d4.gather(1, i4[:, None]).squeeze(1) < 0, -1.0, 1.0)[:, None] * lut4[i4]
+            sqnr4 = 10.0 * math.log10(float((g4 * g4).sum() / (g4 - q4).pow(2).sum()))
+            assert sqnr8 >= 4.85 and sqnr4 >= 10.0, f"SQNR too low: sqnr8={sqnr8:.3f}, sqnr4={sqnr4:.3f}"
+            print(f"[Gate 1 PASS] VQ codebooks SHA-256 verified | SQNR VQ8={sqnr8:.2f} dB, VQ4={sqnr4:.2f} dB", flush=True)
+        except Exception as e:
+            failures += 1
+            print(f"[Gate 1 FAIL] {e}", flush=True)
+
+        # Gate 2: VQ8 Group-8 & 5-trit Cholesky Block-GPTQ strictly beat RTN & 1-bit on correlated H
+        try:
+            di = 128
+            do = 32
+            w_syn = torch.randn((do, di)) * 0.08
+            z_lat = torch.randn((256, 32))
+            mix = torch.randn((32, di)) * 0.5
+            x_corr = z_lat @ mix + torch.randn((256, di)) * 0.12
+            x_rms = torch.sqrt((x_corr * x_corr).mean(dim=0).clamp(min=1e-6))
+            h_full = (x_corr.T @ x_corr) / float(x_corr.shape[0])
+            acc = _BlockHessAccum(di, bsize, dev)
+            acc.update(x_corr)
+            h_3d, _, _ = acc.finalize()
+            assert torch.allclose(_h_to_blks_rot(h_full, 1.0 / x_rms, h64, bsize), _h_to_blks_rot(h_3d, 1.0 / x_rms, h64, bsize), atol=1e-4)
+
+            y_ref = x_corr @ w_syn.T
+            _, w_vq8_gptq = quantize_vq_gptq_gpu(w_syn, x_rms, 7, h_3d, h64, bsize=bsize, lr_rank=0, x_eval=None)
+            _, w_vq8_rtn = quantize_vq_gptq_gpu(w_syn, x_rms, 7, None, h64, bsize=bsize, lr_rank=0, x_eval=None)
+            e_vq8_g = float((y_ref - x_corr @ w_vq8_gptq.T).pow(2).mean().item())
+            e_vq8_r = float((y_ref - x_corr @ w_vq8_rtn.T).pow(2).mean().item())
+            ratio_vq8 = e_vq8_g / max(e_vq8_r, 1e-12)
+
+            _, w_t5 = quantize_tern5_gptq_gpu(w_syn, x_rms, h_3d, h64, bsize=bsize, lr_rank=0, x_eval=None)
+            w_1b = w_syn.sign() * w_syn.abs().mean(dim=-1, keepdim=True)
+            e_t5 = float((y_ref - x_corr @ w_t5.T).pow(2).mean().item())
+            e_1b = float((y_ref - x_corr @ w_1b.T).pow(2).mean().item())
+            ratio_t5 = e_t5 / max(e_1b, 1e-12)
+            assert ratio_vq8 < 0.96 and ratio_t5 < 0.70, f"GPTQ ratios failed: vq8={ratio_vq8:.4f}, t5={ratio_t5:.4f}"
+            print(f"[Gate 2 PASS] Block-GPTQ beats RTN (VQ8 ratio={ratio_vq8:.4f}) & 1-bit (5-trit ratio={ratio_t5:.4f})", flush=True)
+        except Exception as e:
+            failures += 1
+            print(f"[Gate 2 FAIL] {e}", flush=True)
+
+        # Gate 3: Exact pack -> unpack -> matmul parity (cos >= 0.999999) for VQ8, VQ4, 5-trit
+        try:
+            x_m = torch.randn((16, 128))
+            xr_m = torch.ones((128,))
+            w_m = torch.randn((32, 128)) * 0.1
+            for tag, fn in (
+                ("VQ8_256", lambda: quantize_vq_gptq_gpu(w_m, xr_m, 7, None, h64, bsize=bsize, lr_rank=4, x_eval=x_m, is_cb=True)),
+                ("VQ4_256", lambda: quantize_vq_gptq_gpu(w_m, xr_m, 8, None, h64, bsize=bsize, lr_rank=4, x_eval=x_m, is_cb=True)),
+                ("5-trit", lambda: quantize_tern5_gptq_gpu(w_m, xr_m, None, h64, bsize=bsize, lr_rank=4, x_eval=x_m, is_cb=True)),
+            ):
+                rec, w_eff = fn()
+                w_unp = unpack_v17_proj_weight(rec, h64, lut8, lut4, t5lut, dev)
+                cos_m = float(F.cosine_similarity((x_m @ w_unp.T).reshape(-1), (x_m @ w_eff.T).reshape(-1), dim=0).item())
+                assert cos_m >= 0.999999, f"{tag} unpack parity failed: cos={cos_m:.7f}"
+            print("[Gate 3 PASS] Exact COLBLOCK pack->unpack->matmul parity >= 0.999999 (VQ8, VQ4, 5-trit)", flush=True)
+        except Exception as e:
+            failures += 1
+            print(f"[Gate 3 FAIL] {e}", flush=True)
+
+        # Gate 4: `.t16c` roundtrip with `sdc.verify_t16c_file` (VQ8 + VQ4 + 5-trit + 3b_gauss embed + tiny vision)
+        try:
+            cfg_t = {"d_mod": 64, "vocab_size": 128, "n_layers": 2, "ff": 128}
+            emb_pb, _ = _pack_3b_gauss_matrix(torch.randn((128, 64)) * 0.1, 64, h64, None, dev)
+            r_vq8, _ = quantize_vq_gptq_gpu(torch.randn((64, 64)) * 0.1, torch.ones(64), 7, None, h64, bsize=64, is_cb=True)
+            r_vq4, _ = quantize_vq_gptq_gpu(torch.randn((64, 64)) * 0.1, torch.ones(64), 8, None, h64, bsize=64, is_cb=True)
+            r_t5, _ = quantize_tern5_gptq_gpu(torch.randn((64, 64)) * 0.1, torch.ones(64), None, h64, bsize=64, is_cb=True)
+            r_m, _ = quantize_vq_gptq_gpu(torch.randn((128, 64)) * 0.1, torch.ones(64), 7, None, h64, bsize=64, is_cb=True)
+            r_d, _ = quantize_vq_gptq_gpu(torch.randn((64, 128)) * 0.1, torch.ones(128), 7, None, h64, bsize=64, is_cb=True)
+            lyr0 = {
+                "layer_idx": 0, "is_full": False,
+                "g_in": torch.ones(64), "g_pa": torch.ones(64), "g_pf": torch.ones(64), "g_pff": torch.ones(64),
+                "g_qn": torch.ones(16), "g_kn": torch.ones(16), "layer_scalar": torch.ones(1),
+                "projs": {
+                    "self_attn.q_proj": r_vq4, "self_attn.k_proj": r_t5, "self_attn.v_proj": r_t5, "self_attn.o_proj": r_vq8,
+                    "mlp.gate_proj": r_m, "mlp.up_proj": r_m, "mlp.down_proj": r_d,
+                },
+            }
+            v_pb, _ = _pack_3b_gauss_matrix(torch.randn((64, 64)) * 0.1, 64, h64, None, dev)
+            v_mats = [{"name": "model.vision_tower.patch_embedder.input_proj.weight", "do": 64, "di": 64, "bsize": 64, "mode_i": 6, "is_cb": False, "has_fwht": True, "pbytes": v_pb, "inv_s": None, "lr_tuple": None}]
+            v_norms = [("model.vision_tower.std_bias", np.zeros(64, dtype="<f4"))]
+            t16c_p = tmp_dir / "tiny_v17.t16c"
+            nn_c, nm_c, nb_c = pack_v17_t16c([lyr0], torch.ones(64), emb_pb, cfg_t, t16c_p, vis_norms=v_norms, vis_mats=v_mats, bsize=64)
+            ver = sdc.verify_t16c_file(t16c_p)
+            assert ver["n_mats"] == 9 and ver["colblock_mats"] == 7 and nn_c == 9 and nm_c == 9
+            print(f"[Gate 4 PASS] V17 `.t16c` roundtrip verified ({nb_c} B, {nm_c} mats, 7 COLBLOCK)", flush=True)
+        except Exception as e:
+            failures += 1
+            print(f"[Gate 4 FAIL] {e}", flush=True)
+
+        # Gate 5: Full 56L + 27L Vision + Embed byte budget <= 5.55 GiB (text-only <= 5.30 GiB)
+        try:
+            bgt = compute_v17_byte_budget()
+            assert bgt["intact_layers"] == 56 and bgt["null_layers"] == 4
+            assert bgt["text_gib"] <= 5.30 and bgt["total_gib"] <= 5.55, f"Budget exceeded: {bgt}"
+            print(f"[Gate 5 PASS] Byte budget verified: text={bgt['text_gib']:.4f} GiB <= 5.30, full={bgt['total_gib']:.4f} GiB <= 5.55", flush=True)
+        except Exception as e:
+            failures += 1
+            print(f"[Gate 5 FAIL] {e}", flush=True)
+
+        # Gate 6: Corpus decontamination + `<|channel>` template + KV-cache vs full-sequence parity
+        try:
+            assert "<|channel>thought\n<channel|>" in v15.format_gemma4_chat_prompt("hi")
+            assert not v15.is_decontaminated_text("What is the capital of France?")
+            assert v15.is_decontaminated_text("Solve x^2 - 5x + 6 = 0 step by step.")
+            cfg_kv = {"d_mod": 64, "vocab_size": 64, "eps": 1e-6, "escale": 8.0, "softcap": 30.0, "nh": 4, "nkv_s": 2, "nkv_f": 2, "hd_s": 16, "hd_f": 16, "part_l": 0.5, "part_g": 0.5, "theta_l": 1e4, "theta_g": 1e6, "window": 4, "k_eq_v": True}
+            def _mk_l(idx: int, is_f: bool) -> Dict[str, Any]:
+                rq, _ = quantize_vq_gptq_gpu(torch.randn((64, 64)) * 0.1, torch.ones(64), 8, None, h64, bsize=64)
+                rk, _ = quantize_tern5_gptq_gpu(torch.randn((32, 64)) * 0.1, torch.ones(64), None, h64, bsize=64)
+                ro, _ = quantize_vq_gptq_gpu(torch.randn((64, 64)) * 0.1, torch.ones(64), 7, None, h64, bsize=64)
+                rm, _ = quantize_vq_gptq_gpu(torch.randn((128, 64)) * 0.1, torch.ones(64), 7, None, h64, bsize=64)
+                rd, _ = quantize_vq_gptq_gpu(torch.randn((64, 128)) * 0.1, torch.ones(128), 7, None, h64, bsize=64)
+                pr = {"self_attn.q_proj": rq, "self_attn.k_proj": rk, "self_attn.o_proj": ro, "mlp.gate_proj": rm, "mlp.up_proj": rm, "mlp.down_proj": rd}
+                if not is_f:
+                    pr["self_attn.v_proj"] = rk
+                return {"layer_idx": idx, "is_full": is_f, "g_in": torch.ones(64), "g_pa": torch.ones(64), "g_pf": torch.ones(64), "g_pff": torch.ones(64), "g_qn": torch.ones(16), "g_kn": torch.ones(16), "layer_scalar": torch.ones(1), "projs": pr}
+            stack_kv = [_mk_l(0, False), _mk_l(1, True)]
+            emb_kv = torch.randn((64, 64)) * 0.1
+            ids_kv = torch.randint(0, 64, (1, 7))
+            cs_s, sn_s = v15.make_rope_tables(16, 1e4, 8, 16, dev)
+            cs_g, sn_g = v15.make_rope_tables(16, 1e6, 8, 16, dev)
+            h_full = F.embedding(ids_kv, emb_kv) * 8.0
+            for lyr in stack_kv:
+                cr, sr = (cs_g, sn_g) if lyr["is_full"] else (cs_s, sn_s)
+                h_full = forward_v17_q_layer(h_full, lyr, cfg=cfg_kv, cs_r=cr, sn_r=sr, h_gpu=h64, lut8_gpu=lut8, lut4_gpu=lut4, tern5_gpu=t5lut)
+            caches = [{}, {}]
+            h_pref = F.embedding(ids_kv[:, :5], emb_kv) * 8.0
+            for i, lyr in enumerate(stack_kv):
+                cr, sr = (cs_g, sn_g) if lyr["is_full"] else (cs_s, sn_s)
+                h_pref = forward_v17_q_layer(h_pref, lyr, cfg=cfg_kv, cs_r=cr, sn_r=sr, h_gpu=h64, lut8_gpu=lut8, lut4_gpu=lut4, tern5_gpu=t5lut, kv_cache=caches[i], pos_offset=0)
+            h_step = h_pref[:, -1:, :]
+            for pos in (5, 6):
+                h_step = F.embedding(ids_kv[:, pos : pos + 1], emb_kv) * 8.0
+                for i, lyr in enumerate(stack_kv):
+                    cr, sr = (cs_g, sn_g) if lyr["is_full"] else (cs_s, sn_s)
+                    h_step = forward_v17_q_layer(h_step, lyr, cfg=cfg_kv, cs_r=cr, sn_r=sr, h_gpu=h64, lut8_gpu=lut8, lut4_gpu=lut4, tern5_gpu=t5lut, kv_cache=caches[i], pos_offset=pos)
+            diff = float((h_full[:, -1:, :] - h_step).abs().max().item())
+            assert diff < 1e-4, f"KV-cache parity mismatch: max_abs_diff={diff}"
+            print(f"[Gate 6 PASS] Decontamination, <|channel> template & KV-cache sliding+full parity (diff={diff:.2e})", flush=True)
+        except Exception as e:
+            failures += 1
+            print(f"[Gate 6 FAIL] {e}", flush=True)
+
+    print(f"[V17 SELFTEST] Completed with {failures} failures.", flush=True)
+    return 0 if failures == 0 else failures
+
+
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Language-U V17 Lattice Glyph-Core GPU Pipeline")
+    ap.add_argument("--selftest", action="store_true", help="Run 6-gate offline self-verification battery")
+    ap.add_argument("--run", action="store_true", help="Execute full Stage 0-2 V17 GPU pipeline")
+    ap.add_argument("--teacher-model", default="auto")
+    ap.add_argument("--backend", default="auto")
+    ap.add_argument("--out-dir", default="/content/v17_outputs")
+    ap.add_argument("--drive-dir", default="")
+    ap.add_argument("--calib-seqs", type=int, default=256)
+    ap.add_argument("--seq-len", type=int, default=256)
+    ap.add_argument("--post60-steps", type=int, default=250)
+    ap.add_argument("--ee-steps", type=int, default=500)
+    ap.add_argument("--seed", type=int, default=2026)
+    ap.add_argument("--skip-vision", action="store_true")
+    return ap.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if args.selftest:
+        return _selftest()
+    if args.run:
+        return run_v17_pipeline(args)
+    print("Specify --selftest or --run", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -8,6 +8,7 @@
 //! pure-Rust fallback so `cargo test --release` passes with zero external deps.
 
 use crate::codec::{fp16_to_f32, fp32_to_fp16};
+use crate::vq_codebooks::{VQ4_HALF_LUT, VQ8_HALF_LUT};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -164,6 +165,10 @@ pub fn tile16_blk_bytes(block_size: usize, n_bits: u8, is_asym: bool) -> usize {
         32 + block_size.div_ceil(5) * 16
     } else if eff_bits == 8 {
         32 + block_size * 16
+    } else if eff_bits == 9 {
+        32 + (block_size / 8) * 16
+    } else if eff_bits == 10 {
+        32 + (block_size / 4) * 16
     } else {
         let hdr_bytes = if is_asym { 64 } else { 32 };
         let plane_bytes = (block_size / 8) * 16;
@@ -181,7 +186,7 @@ pub fn expected_tile16_bytes(d_out: usize, d_in: usize, block_size: usize, n_bit
     let gauss = (n_bits & T16C_GAUSS_BIT) != 0;
     let rowmajor = (n_bits & T16C_ROWMAJOR_BIT) != 0;
     let eff_bits = n_bits & 0x1F;
-    if eff_bits == 0 || (eff_bits > 5 && eff_bits != 8) {
+    if eff_bits == 0 || (eff_bits > 5 && !(8..=10).contains(&eff_bits)) {
         return Err(format!("invalid tile16 n_bits={n_bits}"));
     }
     if gauss && eff_bits != 2 && eff_bits != 3 {
@@ -190,7 +195,7 @@ pub fn expected_tile16_bytes(d_out: usize, d_in: usize, block_size: usize, n_bit
     if rowmajor && eff_bits > 4 {
         return Err(format!("invalid tile16 T16C_ROWMAJOR_BIT with eff_bits={eff_bits}"));
     }
-    if (eff_bits == 5 || eff_bits == 8) && is_asym {
+    if (eff_bits == 5 || (8..=10).contains(&eff_bits)) && is_asym {
         return Err(format!("invalid tile16 n_bits={n_bits} with is_asym=true"));
     }
     let n_tiles = d_out.div_ceil(16);
@@ -653,8 +658,16 @@ impl T16CMat {
                 return Err(format!("bi_f32 len {} != {}", bi.len(), d_out * n_blks));
             }
         }
-        if idx_u8.len() != d_out * d_in {
-            return Err(format!("idx_u8 len {} != {}", idx_u8.len(), d_out * d_in));
+        let eff_bits = n_bits & 0x1F;
+        let idx_stride = if eff_bits == 9 {
+            d_in / 8
+        } else if eff_bits == 10 {
+            d_in / 4
+        } else {
+            d_in
+        };
+        if idx_u8.len() != d_out * idx_stride {
+            return Err(format!("idx_u8 len {} != {}", idx_u8.len(), d_out * idx_stride));
         }
         if let Some(ref isv) = inv_s {
             if isv.len() != d_in {
@@ -677,10 +690,9 @@ impl T16CMat {
         let quintets = block_size.div_ceil(5);
         let is_colblock = (n_bits & T16C_COLBLOCK_BIT) != 0;
         let rowmajor = (n_bits & T16C_ROWMAJOR_BIT) != 0;
-        let eff_bits = n_bits & 0x1F;
         let max_level = if eff_bits == 5 {
             2
-        } else if eff_bits == 8 {
+        } else if (8..=10).contains(&eff_bits) {
             255
         } else {
             (1u8 << eff_bits) - 1
@@ -706,6 +718,13 @@ impl T16CMat {
                         let bi_h = fp32_to_fp16(bi[sb_idx]).to_le_bytes();
                         dst[off + 32 + r * 2] = bi_h[0];
                         dst[off + 32 + r * 2 + 1] = bi_h[1];
+                    }
+                    if eff_bits == 9 || eff_bits == 10 {
+                        let vq_dim = if eff_bits == 9 { 8 } else { 4 };
+                        let n_groups = block_size / vq_dim;
+                        let row_codes = &idx_u8[gr * idx_stride + blk * n_groups..gr * idx_stride + (blk + 1) * n_groups];
+                        dst[off + 32 + r * n_groups..off + 32 + (r + 1) * n_groups].copy_from_slice(row_codes);
+                        continue;
                     }
                     let row_blk = &idx_u8[gr * d_in + blk * block_size..gr * d_in + (blk + 1) * block_size];
                     for &v in row_blk {
@@ -768,6 +787,32 @@ impl T16CMat {
         })
     }
 
+    fn vq_decode_block(eff_bits: u8, row_codes: &[u8], sc: f32, bsize: usize, w_blk: &mut [f32]) {
+        if eff_bits == 9 {
+            let n_groups = bsize / 8;
+            for g in 0..n_groups {
+                let code = row_codes[g];
+                let sgn = if (code & 0x80) != 0 { -sc } else { sc };
+                let c = &VQ8_HALF_LUT[(code & 0x7F) as usize];
+                let dst = &mut w_blk[g * 8..(g + 1) * 8];
+                for j in 0..8 {
+                    dst[j] = sgn * c[j];
+                }
+            }
+        } else {
+            let n_groups = bsize / 4;
+            for g in 0..n_groups {
+                let code = row_codes[g];
+                let sgn = if (code & 0x80) != 0 { -sc } else { sc };
+                let c = &VQ4_HALF_LUT[(code & 0x7F) as usize];
+                let dst = &mut w_blk[g * 4..(g + 1) * 4];
+                for j in 0..4 {
+                    dst[j] = sgn * c[j];
+                }
+            }
+        }
+    }
+
     pub fn decode_row(&self, row: usize) -> Result<Vec<f32>, String> {
         if row >= self.d_out {
             return Err(format!("decode_row out of bounds: {row} >= {}", self.d_out));
@@ -823,6 +868,11 @@ impl T16CMat {
                     let q = src[off + 32 + c * 16 + r] as i8;
                     w_blk[c] = sc * (q as f32);
                 }
+            } else if eff_bits == 9 || eff_bits == 10 {
+                let vq_dim = if eff_bits == 9 { 8 } else { 4 };
+                let n_groups = bsize / vq_dim;
+                let codes = &src[off + 32 + r * n_groups..off + 32 + (r + 1) * n_groups];
+                Self::vq_decode_block(eff_bits, codes, sc, bsize, w_blk);
             } else {
                 for v in w_blk.iter_mut() {
                     *v = bi;
@@ -932,6 +982,11 @@ impl T16CMat {
                             let q = src[off + 32 + c * 16 + r] as i8;
                             w_blk[c] = sc * (q as f32);
                         }
+                    } else if eff_bits == 9 || eff_bits == 10 {
+                        let vq_dim = if eff_bits == 9 { 8 } else { 4 };
+                        let n_groups = bsize / vq_dim;
+                        let codes = &src[off + 32 + r * n_groups..off + 32 + (r + 1) * n_groups];
+                        Self::vq_decode_block(eff_bits, codes, sc, bsize, &mut w_blk[..bsize]);
                     } else {
                         let bi = if self.is_asym {
                             fp16_to_f32(u16::from_le_bytes([src[off + 32 + r * 2], src[off + 32 + r * 2 + 1]]))
@@ -1049,7 +1104,7 @@ impl T16CMat {
         let can_native_colblock = !self.is_streamed()
             && self.is_colblock()
             && native.and_then(|k| k.gemm_sparse_fn).is_some()
-            && (self.n_bits & 0x1F) != 8;
+            && (self.n_bits & 0x1F) < 8;
         if self.is_streamed() || (self.is_colblock() && !can_native_colblock) {
             let slab = self.read_sparse_slab(None, None)?;
             if tile_norms_fp16.is_some() && cs_skip_thresh > 0.0 {
@@ -1155,7 +1210,7 @@ impl T16CMat {
         let can_native_colblock = !self.is_streamed()
             && self.is_colblock()
             && native.and_then(|k| k.gemm_sparse_fn).is_some()
-            && (self.n_bits & 0x1F) != 8;
+            && (self.n_bits & 0x1F) < 8;
         if self.is_streamed() || (self.is_colblock() && !can_native_colblock) {
             let slab = self.read_sparse_slab(row_tile_mask, col_blk_mask)?;
             return self.eval_sparse_slab(
@@ -1226,7 +1281,7 @@ impl T16CMat {
         let mut y = vec![0f32; k_tokens * d_out];
         let mut skipped: i64 = 0;
         if let Some(sp_fn) = native.and_then(|k| k.gemm_sparse_fn) {
-            if eff_bits != 8 {
+            if eff_bits < 8 {
                 let rptr = row_tile_mask.map_or(ptr::null(), |m| m.as_ptr());
                 let cptr = col_blk_mask.map_or(ptr::null(), |m| m.as_ptr());
                 let rc = unsafe {
@@ -1674,7 +1729,7 @@ impl T16CMat {
         let mut y = vec![0.0f32; k_tokens * d_out];
         let mut skipped: i64 = 0;
         if let Some(sp_fn) = native.and_then(|k| k.gemm_sparse_fn) {
-            if eff_bits != 8 {
+            if eff_bits < 8 {
                 let rptr = row_tile_mask.map_or(ptr::null(), |m| m.as_ptr());
                 let cptr = col_blk_mask.map_or(ptr::null(), |m| m.as_ptr());
                 let rc = unsafe {
@@ -1922,6 +1977,151 @@ fn prepare_x_fwht_with(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn matmul_vq_lut_slice(
+    packed: &[u8],
+    d_out: usize,
+    d_in: usize,
+    bsize: usize,
+    n_bits_raw: u8,
+    is_asym: bool,
+    x_mat: &[f32],
+    k_tokens: usize,
+    y: &mut [f32],
+    threads: usize,
+    tile_norms_fp16: Option<&[u16]>,
+    cs_skip_thresh: f32,
+    row_tile_mask: Option<&[u8]>,
+    col_blk_mask: Option<&[u8]>,
+) -> i64 {
+    let eff_bits = (n_bits_raw & 0x1F) as usize;
+    debug_assert!(eff_bits == 9 || eff_bits == 10);
+    let vq_dim = if eff_bits == 9 { 8usize } else { 4usize };
+    let n_groups = bsize / vq_dim;
+    let n_blks = d_in / bsize;
+    let n_tiles = d_out.div_ceil(16);
+    let tblk_bytes = tile16_blk_bytes(bsize, n_bits_raw, is_asym);
+    let is_colblock = (n_bits_raw & T16C_COLBLOCK_BIT) != 0;
+    let active_blks: Vec<usize> = match col_blk_mask {
+        Some(cm) => (0..n_blks).filter(|&b| cm[b] != 0).collect(),
+        None => (0..n_blks).collect(),
+    };
+    let active_tiles = match row_tile_mask {
+        Some(rm) => rm.iter().filter(|&&v| v != 0).count(),
+        None => n_tiles,
+    };
+    let has_explicit_masks = row_tile_mask.is_some() || col_blk_mask.is_some();
+    let total_cs_skipped = std::sync::atomic::AtomicI64::new(0);
+    let nthreads = threads.max(1).min(d_out);
+    let chunk = d_out.div_ceil(nthreads).max(1);
+    let mut lut = vec![0.0f32; active_blks.len() * n_groups * 256];
+
+    for tok in 0..k_tokens {
+        let xk = &x_mat[tok * d_in..(tok + 1) * d_in];
+        for (bi, &blk) in active_blks.iter().enumerate() {
+            let xb = &xk[blk * bsize..(blk + 1) * bsize];
+            for g in 0..n_groups {
+                let dst_g = &mut lut[(bi * n_groups + g) * 256..(bi * n_groups + g + 1) * 256];
+                if eff_bits == 9 {
+                    let xg = &xb[g * 8..(g + 1) * 8];
+                    let (x0, x1, x2, x3, x4, x5, x6, x7) =
+                        (xg[0], xg[1], xg[2], xg[3], xg[4], xg[5], xg[6], xg[7]);
+                    for c in 0..128 {
+                        let ct = &VQ8_HALF_LUT[c];
+                        let d = ct[0] * x0
+                            + ct[1] * x1
+                            + ct[2] * x2
+                            + ct[3] * x3
+                            + ct[4] * x4
+                            + ct[5] * x5
+                            + ct[6] * x6
+                            + ct[7] * x7;
+                        dst_g[c] = d;
+                        dst_g[128 + c] = -d;
+                    }
+                } else {
+                    let xg = &xb[g * 4..(g + 1) * 4];
+                    let (x0, x1, x2, x3) = (xg[0], xg[1], xg[2], xg[3]);
+                    for c in 0..128 {
+                        let ct = &VQ4_HALF_LUT[c];
+                        let d = ct[0] * x0 + ct[1] * x1 + ct[2] * x2 + ct[3] * x3;
+                        dst_g[c] = d;
+                        dst_g[128 + c] = -d;
+                    }
+                }
+            }
+        }
+        let x_blk_norms: Vec<f32> = if tile_norms_fp16.is_some() && cs_skip_thresh > 0.0 {
+            (0..n_blks)
+                .map(|blk| {
+                    let xb = &xk[blk * bsize..(blk + 1) * bsize];
+                    xb.iter().map(|&v| v * v).sum::<f32>().sqrt()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let yk = &mut y[tok * d_out..(tok + 1) * d_out];
+        let yk_addr = yk.as_mut_ptr() as usize;
+        let xbn = &x_blk_norms;
+        let ablk_ref = &active_blks;
+        let lut_ref = &lut;
+        let skip_ref = &total_cs_skipped;
+        crate::thread_pool::par_for_chunks(d_out, chunk, nthreads, |_cid, r_start, r_end| {
+            for row in r_start..r_end {
+                let t = row / 16;
+                if let Some(rm) = row_tile_mask {
+                    if rm[t] == 0 {
+                        unsafe {
+                            *(yk_addr as *mut f32).add(row) = 0.0;
+                        }
+                        continue;
+                    }
+                }
+                let r = row % 16;
+                let mut acc = 0.0f64;
+                for (bi, &blk) in ablk_ref.iter().enumerate() {
+                    if let Some(norms) = tile_norms_fp16 {
+                        let wn = fp16_to_f32(norms[t * n_blks + blk]);
+                        if wn * xbn[blk] <= cs_skip_thresh {
+                            if r == 0 {
+                                skip_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                    }
+                    let off = if is_colblock {
+                        (blk * n_tiles + t) * tblk_bytes
+                    } else {
+                        (t * n_blks + blk) * tblk_bytes
+                    };
+                    let sc = fp16_to_f32(u16::from_le_bytes([packed[off + r * 2], packed[off + r * 2 + 1]])) as f64;
+                    let codes = &packed[off + 32 + r * n_groups..off + 32 + (r + 1) * n_groups];
+                    let gl = &lut_ref[bi * n_groups * 256..(bi + 1) * n_groups * 256];
+                    debug_assert_eq!(codes.len(), n_groups);
+                    debug_assert_eq!(gl.len(), n_groups * 256);
+                    let mut bsum = 0.0f32;
+                    for g in 0..n_groups {
+                        unsafe {
+                            bsum += *gl.get_unchecked(g * 256 + (*codes.get_unchecked(g) as usize));
+                        }
+                    }
+                    acc += sc * (bsum as f64);
+                }
+                unsafe {
+                    *(yk_addr as *mut f32).add(row) = acc as f32;
+                }
+            }
+        });
+    }
+    if has_explicit_masks {
+        let skipped_per_tok = ((n_tiles - active_tiles) * n_blks + active_tiles * (n_blks - active_blks.len())) as i64;
+        skipped_per_tok * (k_tokens.div_ceil(4).max(1) as i64)
+    } else {
+        total_cs_skipped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn matmul_tilemajor_slice(
     packed_slice: &[u8],
     d_out: usize,
@@ -1938,34 +2138,10 @@ fn matmul_tilemajor_slice(
     name: &str,
 ) -> Result<(Vec<f32>, i64), String> {
     let mut y = vec![0f32; k_tokens * d_out];
+    let eff_bits = n_bits_tile & 0x1F;
     let mut skipped: i64 = 0;
-    if let Some(kern) = native {
-        let (norm_ptr, eff_thresh) = match tile_norms_fp16 {
-            Some(n) if cs_skip_thresh > 0.0 => (n.as_ptr(), cs_skip_thresh),
-            _ => (ptr::null(), 0.0f32),
-        };
-        let rc = unsafe {
-            (kern.gemm_fn)(
-                packed_slice.as_ptr(),
-                norm_ptr,
-                x_mat.as_ptr(),
-                y.as_mut_ptr(),
-                d_out as i32,
-                d_in as i32,
-                block_size as i32,
-                n_bits_tile as i32,
-                if is_asym { 1 } else { 0 },
-                k_tokens as i32,
-                eff_thresh,
-                threads.max(1) as i32,
-                &mut skipped as *mut i64,
-            )
-        };
-        if rc != 0 {
-            return Err(format!("native gemm_bitserial_tile16_batch failed rc={rc} on {name}"));
-        }
-    } else {
-        skipped = matmul_rust_slice(
+    if eff_bits == 9 || eff_bits == 10 {
+        skipped = matmul_vq_lut_slice(
             packed_slice,
             d_out,
             d_in,
@@ -1978,8 +2154,54 @@ fn matmul_tilemajor_slice(
             threads,
             tile_norms_fp16,
             cs_skip_thresh,
+            None,
+            None,
         );
+        return Ok((y, skipped));
     }
+    if eff_bits < 8 {
+        if let Some(kern) = native {
+            let (norm_ptr, eff_thresh) = match tile_norms_fp16 {
+                Some(n) if cs_skip_thresh > 0.0 => (n.as_ptr(), cs_skip_thresh),
+                _ => (ptr::null(), 0.0f32),
+            };
+            let rc = unsafe {
+                (kern.gemm_fn)(
+                    packed_slice.as_ptr(),
+                    norm_ptr,
+                    x_mat.as_ptr(),
+                    y.as_mut_ptr(),
+                    d_out as i32,
+                    d_in as i32,
+                    block_size as i32,
+                    n_bits_tile as i32,
+                    if is_asym { 1 } else { 0 },
+                    k_tokens as i32,
+                    eff_thresh,
+                    threads.max(1) as i32,
+                    &mut skipped as *mut i64,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("native gemm_bitserial_tile16_batch failed rc={rc} on {name}"));
+            }
+            return Ok((y, skipped));
+        }
+    }
+    skipped = matmul_rust_slice(
+        packed_slice,
+        d_out,
+        d_in,
+        block_size,
+        n_bits_tile,
+        is_asym,
+        x_mat,
+        k_tokens,
+        &mut y,
+        threads,
+        tile_norms_fp16,
+        cs_skip_thresh,
+    );
     Ok((y, skipped))
 }
 
@@ -2008,6 +2230,24 @@ fn matmul_rust_slice(
     let is_colblock = (n_bits_raw & T16C_COLBLOCK_BIT) != 0;
     let rowmajor = (n_bits_raw & T16C_ROWMAJOR_BIT) != 0;
     let eff_bits = (n_bits_raw & 0x1F) as usize;
+    if eff_bits == 9 || eff_bits == 10 {
+        return matmul_vq_lut_slice(
+            packed,
+            d_out,
+            d_in,
+            bsize,
+            n_bits_raw,
+            is_asym,
+            x_mat,
+            k_tokens,
+            y,
+            threads,
+            tile_norms_fp16,
+            cs_skip_thresh,
+            None,
+            None,
+        );
+    }
     let total_skipped = std::sync::atomic::AtomicI64::new(0);
 
     let nthreads = threads.max(1).min(d_out);
@@ -2136,6 +2376,24 @@ fn matmul_rust_sparse_slice(
     let is_colblock = (n_bits_raw & T16C_COLBLOCK_BIT) != 0;
     let rowmajor = (n_bits_raw & T16C_ROWMAJOR_BIT) != 0;
     let eff_bits = (n_bits_raw & 0x1F) as usize;
+    if eff_bits == 9 || eff_bits == 10 {
+        return matmul_vq_lut_slice(
+            packed,
+            d_out,
+            d_in,
+            bsize,
+            n_bits_raw,
+            is_asym,
+            x_mat,
+            k_tokens,
+            y,
+            threads,
+            None,
+            0.0,
+            row_tile_mask,
+            col_blk_mask,
+        );
+    }
     let active_blks: Vec<usize> = match col_blk_mask {
         Some(cm) => (0..n_blks).filter(|&b| cm[b] != 0).collect(),
         None => (0..n_blks).collect(),
@@ -4355,5 +4613,107 @@ mod tests {
         let y_orig = m_orig.project_batch(&x, 3, None, 2).unwrap();
         let y_comp = m_comp.project_batch(&x, 3, None, 2).unwrap();
         assert_eq!(y_orig, y_comp, "ZPlaneArchive projection must be 100% bit-exact");
+    }
+
+    #[test]
+    fn test_vq8_256_and_vq4_256_pack_decode_lut_gemm_parity() {
+        let mut h = crate::sha256::Sha256::new();
+        for row in &crate::vq_codebooks::VQ8_HALF_LUT {
+            for &v in row {
+                h.update(&v.to_le_bytes());
+            }
+        }
+        for row in &crate::vq_codebooks::VQ4_HALF_LUT {
+            for &v in row {
+                h.update(&v.to_le_bytes());
+            }
+        }
+        let got_sha: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(got_sha, crate::vq_codebooks::VQ_CODEBOOKS_SHA256);
+
+        let d_out = 37usize;
+        let d_in = 128usize;
+        let bsize = 64usize;
+        let n_blks = d_in / bsize;
+        let n_tiles = d_out.div_ceil(16);
+        let sc: Vec<f32> = (0..d_out * n_blks).map(|i| 0.05 + (i % 7) as f32 * 0.01).collect();
+        let inv_s: Vec<f32> = (0..d_in).map(|i| 0.85 + (i % 9) as f32 * 0.03).collect();
+        let r_lr = 4usize;
+        let lr = Int8LowRank {
+            rank: r_lr,
+            d_out,
+            d_in,
+            su: vec![0.02; d_out],
+            sv: vec![0.03; r_lr],
+            u_i8: (0..d_out * r_lr).map(|i| ((i * 11 % 19) as i8) - 9).collect(),
+            v_i8: (0..r_lr * d_in).map(|i| ((i * 5 % 17) as i8) - 8).collect(),
+        };
+        let x: Vec<f32> = (0..4 * d_in).map(|i| ((i * 13 % 23) as f32 - 11.0) * 0.08).collect();
+
+        for &(eff_bits, vq_dim) in &[(9u8, 8usize), (10u8, 4usize)] {
+            for &colblock in &[false, true] {
+                let n_bits = eff_bits | if colblock { T16C_COLBLOCK_BIT } else { 0 };
+                let codes: Vec<u8> = (0..d_out * (d_in / vq_dim))
+                    .map(|i| (((i * 37) % 128) as u8) | if i % 3 == 0 { 0x80 } else { 0 })
+                    .collect();
+                let mat = T16CMat::pack_from_components(
+                    format!("vq.test.{eff_bits}.{colblock}"),
+                    d_out,
+                    d_in,
+                    bsize,
+                    n_bits,
+                    false,
+                    true,
+                    &sc,
+                    None,
+                    &codes,
+                    Some(inv_s.clone()),
+                    Some(lr.clone()),
+                )
+                .unwrap();
+
+                let mut y_ref = vec![0.0f32; 4 * d_out];
+                for row in 0..d_out {
+                    let w_row = mat.decode_row(row).unwrap();
+                    for tok in 0..4 {
+                        let dot: f32 = w_row.iter().zip(&x[tok * d_in..(tok + 1) * d_in]).map(|(a, b)| a * b).sum();
+                        y_ref[tok * d_out + row] = dot;
+                    }
+                }
+
+                let (y_got, _) = mat.project_batch_cs(&x, 4, None, 2, None, 0.0).unwrap();
+                for (a, b) in y_ref.iter().zip(y_got.iter()) {
+                    assert!((a - b).abs() < 1e-4, "eff={eff_bits} col={colblock}: {a} vs {b}");
+                }
+
+                let row_mask: Vec<u8> = (0..n_tiles).map(|t| if t % 2 == 0 { 1 } else { 0 }).collect();
+                let col_mask: Vec<u8> = (0..n_blks).map(|b| if b == 0 { 1 } else { 0 }).collect();
+                let (y_sp, skipped) = mat.project_batch_sparse(&x, 4, None, 2, Some(&row_mask), Some(&col_mask)).unwrap();
+                assert!(skipped > 0);
+
+                let mut x_sp_raw = x.clone();
+                for tok in 0..4 {
+                    for blk in 0..n_blks {
+                        if col_mask[blk] == 0 {
+                            x_sp_raw[tok * d_in + blk * bsize..tok * d_in + (blk + 1) * bsize].fill(0.0);
+                        }
+                    }
+                }
+                let mut y_sp_ref = vec![0.0f32; 4 * d_out];
+                for row in 0..d_out {
+                    if row_mask[row / 16] == 0 {
+                        continue;
+                    }
+                    let w_row = mat.decode_row(row).unwrap();
+                    for tok in 0..4 {
+                        let dot: f32 = w_row.iter().zip(&x_sp_raw[tok * d_in..(tok + 1) * d_in]).map(|(a, b)| a * b).sum();
+                        y_sp_ref[tok * d_out + row] = dot;
+                    }
+                }
+                for (a, b) in y_sp_ref.iter().zip(y_sp.iter()) {
+                    assert!((a - b).abs() < 1e-4, "sparse eff={eff_bits} col={colblock}: {a} vs {b}");
+                }
+            }
+        }
     }
 }

@@ -20,4 +20,5 @@ pub mod tokenizer;
 pub mod tri_modal;
 pub mod va_mirror;
 pub mod vision;
+pub mod vq_codebooks;
 pub mod zk_cluster;
