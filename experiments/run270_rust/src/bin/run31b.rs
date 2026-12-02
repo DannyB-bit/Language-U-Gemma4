@@ -5347,6 +5347,9 @@ fn run() -> Result<(), String> {
     let tri_modal_gate = args.iter().any(|a| a == "--tri-modal-gate");
     let tri_modal_log = tri_modal_gate || args.iter().any(|a| a == "--tri-modal-log");
     let dump_logits = get("--dump-logits");
+    // Append [u32 element_count, f32 hidden...] records for CC-lookup 31B.
+    let dump_hidden = get("--dump-hidden");
+    let dump_hidden_only = args.iter().any(|a| a == "--dump-hidden-only");
     let dump_vision_soft = get("--dump-vision-soft");
     let vision_only = args.iter().any(|a| a == "--vision-only");
     let ids_arg = get("--ids");
@@ -6990,6 +6993,26 @@ fn run() -> Result<(), String> {
         false,
         Some(&vis_kv_ends),
     )?;
+    if let Some(ref hp) = dump_hidden {
+        use std::io::Write as _;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(hp)
+            .map_err(|e| format!("open --dump-hidden {hp}: {e}"))?;
+        file.write_all(&(last_backbone_h.len() as u32).to_le_bytes())
+            .and_then(|()| file.write_all(&last_backbone_h.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()))
+            .map_err(|e| format!("write --dump-hidden {hp}: {e}"))?;
+        println!("CC31_HIDDEN path={hp} d={} append=true", last_backbone_h.len());
+    }
+    if dump_hidden_only {
+        print_runtime_telemetry(&rt, pinned_bytes, embed_bytes, t_pf.elapsed().as_secs_f64(), 0.0);
+        if let (Some(ref ckpt_path), Some((_, ref arena))) = (&va_mirror_checkpoint, &va_mirror_state) {
+            let (pages, bytes) = arena.save_sparse_checkpoint(Path::new(ckpt_path))?;
+            println!("VAMIRROR31B_SAVED path={ckpt_path} pages={pages} bytes={bytes} writes={}", arena.total_writes);
+        }
+        continue;
+    }
     let mut prefill_logits = rt.compute_logits_batch_mode(&last_backbone_h, 1, dump_logits.is_none())?;
     let mut tri_gate = if tri_modal_log {
         Some(TriModalConsensusGate::new(build_tri_modal_config(
