@@ -43,6 +43,7 @@ import run_v15_coherent_core16_gpu as v15  # noqa: E402
 import run_v16_glyph_core_gpu as v16  # noqa: E402
 import spatial_district_converter as sdc  # noqa: E402
 import train_c8d_pattern_bank as c8d  # noqa: E402
+import vision_v17_hybrid as v17v  # noqa: E402
 import vq_codebooks as vqc  # noqa: E402
 
 V17_REVISION = "v17_1_lattice_glyph_core56_vq16_vq8_vq4_tern5_vis27_ee"
@@ -134,19 +135,20 @@ def compute_v17_byte_budget(
             mi, bs_p, rk, _ = get_v17_proj_spec(l_idx, pn, bsize=bsize, noncore_mlp_mode=noncore_mlp_mode)
             lm_bytes += _mb(do, di, mi, rk, bs_p)
 
+    def _vis_mb(do: int, di: int, nb: int, lrr: int) -> int:
+        pb = p3.expected_tile16_bytes(do, di, 64, nb, False)
+        lr = (do * 4 + lrr * 4 + do * lrr + lrr * di) if lrr > 0 else 0
+        return pb + lr + 128
+
     embed_bytes = p3.expected_tile16_bytes(vocab_sz, d_mod, bsize, 3 | p3.T16C_GAUSS_BIT, False) + 128
-    pos_one_bytes = p3.expected_tile16_bytes(10240, 1152, 64, 3 | p3.T16C_GAUSS_BIT, False) + 128
-    vis_hi_layer = 4 * _mb(1152, 1152, 6, 16, 64) + 2 * _mb(4304, 1152, 6, 16, 64) + _mb(1152, 4352, 6, 16, 64)
-    vis_lo_layer = 4 * _mb(1152, 1152, 6, 8, 64) + 2 * _mb(4304, 1152, 6, 8, 64) + _mb(1152, 4352, 6, 8, 64)
-    vis_bytes = (
-        _mb(1152, 768, 6, 16, 64)
-        + 2 * pos_one_bytes
-        + _mb(d_mod, 1152, 6, 32, 64)
-        + 5 * vis_hi_layer
-        + 22 * vis_lo_layer
-    )
+    vis_fixed = _vis_mb(1152, 768, 8, 0) + 2 * _vis_mb(10240, 1152, 8, 0) + _vis_mb(d_mod, 1152, 8, 0)
+    vis_q8_l = 4 * _vis_mb(1152, 1152, 8, 0) + 2 * _vis_mb(4304, 1152, 8, 0) + _vis_mb(1152, 4352, 8, 0)
+    vis_4b_l = 4 * _vis_mb(1152, 1152, 4, 12) + 2 * _vis_mb(4304, 1152, 4, 12) + _vis_mb(1152, 4352, 4, 12)
+    vis_bytes = vis_fixed + 7 * vis_q8_l + 20 * vis_4b_l
+    vis_max_bytes = vis_fixed + 27 * vis_q8_l
     text_bytes = lm_bytes + embed_bytes
     total_bytes = text_bytes + vis_bytes
+    total_max_bytes = text_bytes + vis_max_bytes
     return {
         "intact_layers": len(V17_INTACT_LAYERS),
         "null_layers": len(V17_NULL_LAYERS),
@@ -157,8 +159,12 @@ def compute_v17_byte_budget(
         "text_gib": round(text_bytes / (1024**3), 4),
         "vision_bytes": vis_bytes,
         "vision_gib": round(vis_bytes / (1024**3), 4),
+        "vision_max_q8_bytes": vis_max_bytes,
+        "vision_max_q8_gib": round(vis_max_bytes / (1024**3), 4),
         "total_bytes": total_bytes,
         "total_gib": round(total_bytes / (1024**3), 4),
+        "total_max_q8_bytes": total_max_bytes,
+        "total_max_q8_gib": round(total_max_bytes / (1024**3), 4),
     }
 
 
@@ -634,230 +640,13 @@ def pack_vision_tower_3b_gauss(
     lib_fq: Any,
     device: torch.device,
 ) -> Tuple[List[Tuple[str, np.ndarray]], List[Dict[str, Any]], Dict[str, Any]]:
-    """Pack 27L Gemma 4 Vision Tower + `embed_vision` as GPTQ `3b_gauss` (bsize=64) and verify `vis_cos >= 0.975`."""
-    from huggingface_hub import snapshot_download
-    from transformers import AutoConfig, Gemma4ImageProcessor
-    from transformers.models.gemma4.modeling_gemma4 import Gemma4MultimodalEmbedder, Gemma4VisionModel
-    from PIL import Image, ImageDraw
+    """Pack 27L Gemma 4 Vision Tower + `embed_vision` via adaptive `4b_lloyd+SVD12 / Q8` (`vis_cos >= 0.975`)."""
+    del lib_fq
+    return v17v.pack_vision_tower_hybrid(teacher_id, device, _load_safetensors_key_map, _read_vision_tensor_f32)
 
-    t0 = time.time()
-    snap_dir = Path(snapshot_download(teacher_id, local_files_only=True))
-    key_map = _load_safetensors_key_map(snap_dir)
-    if "model.vision_tower.patch_embedder.input_proj.weight" not in key_map and "model.vision_tower.patch_embedder.input_proj.weight_packed" not in key_map:
-        raise FileNotFoundError(f"Vision tower weights not found in snapshot {snap_dir}")
 
-    h64_gpu = torch.from_numpy(pa.make_sylvester_hadamard(64)).to(device=device, dtype=torch.float32)
-    readers: Dict[Path, Any] = {}
-    vis_norms: List[Tuple[str, np.ndarray]] = []
-    vis_mats: List[Dict[str, Any]] = []
-    ref_sd: Dict[str, torch.Tensor] = {}
-    q_sd: Dict[str, torch.Tensor] = {}
 
-    try:
-        for raw_k in sorted(key_map.keys()):
-            if not (raw_k.startswith("model.vision_tower.") or raw_k.startswith("model.embed_vision.")):
-                continue
-            if raw_k.endswith(".weight_scale"):
-                continue
-            base_k = raw_k[: -len("_packed")] if raw_k.endswith(".weight_packed") else raw_k
-            if base_k not in ref_sd:
-                ref_sd[base_k] = _read_vision_tensor_f32(key_map, base_k, readers)
-                q_sd[base_k] = ref_sd[base_k].clone()
-    finally:
-        readers.clear()
 
-    full_cfg = AutoConfig.from_pretrained(str(snap_dir), local_files_only=True)
-    full_cfg.vision_config._attn_implementation = "sdpa"
-    img_proc = Gemma4ImageProcessor.from_pretrained(str(snap_dir), local_files_only=True)
-
-    # 4 calibration frames (disjoint patterns/gradients/shapes) + 2 held-out parity eval frames
-    cal_frames: List[Any] = []
-    for c_idx in range(4):
-        arr_im = np.zeros((672, 672, 3), dtype=np.uint8)
-        yy, xx = np.meshgrid(np.linspace(0.0, 1.0, 672, dtype=np.float32), np.linspace(0.0, 1.0, 672, dtype=np.float32), indexing="ij")
-        if c_idx == 0:
-            arr_im[..., 0] = (255.0 * xx).astype(np.uint8)
-            arr_im[..., 1] = (255.0 * yy).astype(np.uint8)
-            arr_im[..., 2] = (255.0 * (0.5 + 0.5 * np.sin(12.0 * xx) * np.cos(12.0 * yy))).astype(np.uint8)
-        elif c_idx == 1:
-            chk = (((xx * 24).astype(np.int32) + (yy * 24).astype(np.int32)) % 2) * 210 + 25
-            arr_im[..., 0] = chk.astype(np.uint8)
-            arr_im[..., 1] = (255 - chk).astype(np.uint8)
-            arr_im[..., 2] = (128 + 90 * np.sin(18.0 * (xx - yy))).astype(np.uint8)
-        elif c_idx == 2:
-            rr = np.sqrt((xx - 0.5) ** 2 + (yy - 0.5) ** 2)
-            arr_im[..., 0] = (255.0 * np.clip(1.0 - 1.4 * rr, 0.0, 1.0)).astype(np.uint8)
-            arr_im[..., 1] = (255.0 * (0.5 + 0.5 * np.cos(28.0 * rr))).astype(np.uint8)
-            arr_im[..., 2] = (255.0 * yy).astype(np.uint8)
-        else:
-            arr_im[:] = (240, 244, 248)
-        im_c = Image.fromarray(arr_im, mode="RGB")
-        drc = ImageDraw.Draw(im_c)
-        drc.text((28, 28), f"CALIBRATION MULTI-SCALE SCENE {c_idx}", fill=(20, 15, 10))
-        for k_box in range(18):
-            x0 = 18 + (k_box * 35) % 600
-            y0 = 70 + ((c_idx * 53 + k_box * 41) % 520)
-            drc.rectangle([x0, y0, min(660, x0 + 28), min(660, y0 + 55)], outline=(15, 25, 35), fill=((k_box * 59) % 255, (c_idx * 83 + k_box * 29) % 255, 165))
-        cal_frames.append(im_c)
-
-    eval_frames: List[Any] = []
-    for idx in range(2):
-        im = Image.new("RGB", (672, 672), (245, 248, 252))
-        dr = ImageDraw.Draw(im)
-        dr.text((20, 20), f"GEMMA4 V17 VISION PARITY FRAME {idx}", fill=(15, 20, 30))
-        for b in range(24):
-            dr.rectangle([20 + b * 25, 100 + ((idx * 37 + b * 19) % 240), 38 + b * 25, 420], fill=((b * 41) % 255, (b * 73) % 255, 180))
-        eval_frames.append(im)
-
-    # Collect activation Hessians, channel RMS, and sample rows across calibration frames
-    vt_cal = Gemma4VisionModel(full_cfg.vision_config).to(device=device, dtype=torch.float32).eval()
-    ev_cal = Gemma4MultimodalEmbedder(full_cfg.vision_config, full_cfg.text_config).to(device=device, dtype=torch.float32).eval()
-    vt_cal.load_state_dict({k[len("model.vision_tower."):]: v for k, v in ref_sd.items() if k.startswith("model.vision_tower.")}, strict=True)
-    ev_cal.load_state_dict({k[len("model.embed_vision."):]: v for k, v in ref_sd.items() if k.startswith("model.embed_vision.")}, strict=True)
-
-    acc_map: Dict[str, _BlockHessAccum] = {}
-    hooks: List[Any] = []
-
-    def _reg_pre(mod: nn.Module, acc_key: str, di_raw: int, pad_di: int = 0) -> None:
-        target = getattr(mod, "linear", mod)
-        di_eff = pad_di if pad_di > di_raw else di_raw
-        acc = _BlockHessAccum(di_eff, 64, device, max_eval=1024)
-        acc_map[acc_key] = acc
-
-        def _pre(_m: nn.Module, args: Tuple[Any, ...]) -> None:
-            x = args[0].detach().reshape(-1, di_raw).float()
-            if pad_di > di_raw:
-                x = F.pad(x, (0, pad_di - di_raw))
-            acc.update(x)
-
-        hooks.append(target.register_forward_pre_hook(_pre))
-
-    _reg_pre(vt_cal.patch_embedder.input_proj, "input_proj", 768)
-    for lv, lv_mod in enumerate(vt_cal.encoder.layers):
-        _reg_pre(lv_mod.self_attn.q_proj, f"L{lv}.attn_in", 1152)
-        _reg_pre(lv_mod.self_attn.o_proj, f"L{lv}.o_in", 1152)
-        _reg_pre(lv_mod.mlp.gate_proj, f"L{lv}.mlp_in", 1152)
-        _reg_pre(lv_mod.mlp.down_proj, f"L{lv}.down_in", 4304, pad_di=4352)
-    _reg_pre(ev_cal.embedding_projection, "embed_vision", 1152)
-
-    for b0 in range(0, len(cal_frames), 2):
-        inp_c = img_proc(images=cal_frames[b0 : b0 + 2], return_tensors="pt")
-        out_c = vt_cal(pixel_values=inp_c["pixel_values"].to(device=device, dtype=torch.float32), pixel_position_ids=inp_c["image_position_ids"].to(device=device)).last_hidden_state
-        _ = ev_cal(out_c)
-        del inp_c, out_c
-    for hk in hooks:
-        hk.remove()
-    del vt_cal, ev_cal
-    torch.cuda.empty_cache()
-
-    stats_cache: Dict[str, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-    for ak, acc in acc_map.items():
-        hb, xr, xe = acc.finalize()
-        if ak.endswith(".down_in"):
-            xr = xr.clone()
-            xr[4304:] = 1.0
-            hb = hb.clone()
-            idx_pad = torch.arange(16, 64, device=hb.device)
-            hb[-1, idx_pad, idx_pad] = 1.0
-        stats_cache[ak] = (hb, xr, xe)
-    acc_map.clear()
-
-    def _add_gptq_mat(name: str, sd_key: str, acc_key: str, lr_rk: int, pad_to: Optional[int] = None) -> None:
-        w_t = ref_sd[sd_key]
-        do, di_orig = int(w_t.shape[0]), int(w_t.shape[1])
-        w_in = F.pad(w_t, (0, pad_to - di_orig)) if (pad_to is not None and pad_to > di_orig) else w_t
-        hb, xr, xe = stats_cache[acc_key]
-        pb, inv_s_np, lr_tup, w_rec = quantize_3b_gauss_gptq_gpu(w_in, xr, hb, h64_gpu, bsize=64, lr_rank=lr_rk, x_eval=xe)
-        vis_mats.append({
-            "name": name, "do": do, "di": int(w_in.shape[1]), "bsize": 64,
-            "mode_i": 6, "is_cb": False, "has_fwht": True, "pbytes": pb, "inv_s": inv_s_np, "lr_tuple": lr_tup,
-        })
-        q_sd[sd_key] = w_rec[:, :di_orig].clone()
-
-    for nk in ("model.vision_tower.std_bias", "model.vision_tower.std_scale"):
-        if nk in ref_sd:
-            vis_norms.append((nk, ref_sd[nk].numpy().astype("<f4")))
-
-    pos_k = "model.vision_tower.patch_embedder.position_embedding_table"
-    pos_t = ref_sd[pos_k]
-    assert pos_t.ndim == 3 and pos_t.shape[0] == 2, f"Unexpected pos table shape {tuple(pos_t.shape)}"
-    pb0, r0 = _pack_3b_gauss_matrix(pos_t[0], 64, h64_gpu, lib_fq, device)
-    pb1, r1 = _pack_3b_gauss_matrix(pos_t[1], 64, h64_gpu, lib_fq, device)
-    q_sd[pos_k] = torch.stack([r0, r1], dim=0)
-    for idx_p, pb_p, shape_p in ((0, pb0, pos_t[0].shape), (1, pb1, pos_t[1].shape)):
-        vis_mats.append({
-            "name": f"{pos_k}.{idx_p}", "do": int(shape_p[0]), "di": int(shape_p[1]), "bsize": 64,
-            "mode_i": 6, "is_cb": False, "has_fwht": True, "pbytes": pb_p, "inv_s": None, "lr_tuple": None,
-        })
-
-    in_k = "model.vision_tower.patch_embedder.input_proj.weight"
-    _add_gptq_mat(in_k, in_k, "input_proj", lr_rk=16)
-
-    for l in range(27):
-        pfx = f"model.vision_tower.encoder.layers.{l}"
-        lr_l = 16 if l in (0, 1, 24, 25, 26) else 8
-        for ns in (
-            "input_layernorm.weight", "post_attention_layernorm.weight",
-            "pre_feedforward_layernorm.weight", "post_feedforward_layernorm.weight",
-            "self_attn.q_norm.weight", "self_attn.k_norm.weight",
-        ):
-            nk = f"{pfx}.{ns}"
-            vis_norms.append((nk, ref_sd[nk].numpy().astype("<f4")))
-        for ms, ak_s, pad_di in (
-            ("self_attn.q_proj.linear.weight", f"L{l}.attn_in", None),
-            ("self_attn.k_proj.linear.weight", f"L{l}.attn_in", None),
-            ("self_attn.v_proj.linear.weight", f"L{l}.attn_in", None),
-            ("self_attn.o_proj.linear.weight", f"L{l}.o_in", None),
-            ("mlp.gate_proj.linear.weight", f"L{l}.mlp_in", None),
-            ("mlp.up_proj.linear.weight", f"L{l}.mlp_in", None),
-            ("mlp.down_proj.linear.weight", f"L{l}.down_in", 4352),
-        ):
-            mk = f"{pfx}.{ms}"
-            alt_mk = f"{pfx}.{ms.replace('.linear.weight', '.weight')}"
-            use_k = mk if mk in ref_sd else alt_mk
-            _add_gptq_mat(mk, use_k, ak_s, lr_rk=lr_l, pad_to=pad_di)
-
-    ev_k = "model.embed_vision.embedding_projection.weight"
-    _add_gptq_mat(ev_k, ev_k, "embed_vision", lr_rk=32)
-    stats_cache.clear()
-
-    # Live Vision Tower + embed_vision cosine parity check on 2 held-out Optical VA frames
-    inp_vis = img_proc(images=eval_frames, return_tensors="pt")
-    pix = inp_vis["pixel_values"].to(device=device, dtype=torch.float32)
-    pos_ids = inp_vis["image_position_ids"].to(device=device)
-
-    def _run_vis(sd: Dict[str, torch.Tensor]) -> torch.Tensor:
-        vt = Gemma4VisionModel(full_cfg.vision_config).to(device=device, dtype=torch.float32).eval()
-        ev = Gemma4MultimodalEmbedder(full_cfg.vision_config, full_cfg.text_config).to(device=device, dtype=torch.float32).eval()
-        vt.load_state_dict({k[len("model.vision_tower."):]: v for k, v in sd.items() if k.startswith("model.vision_tower.")}, strict=True)
-        ev.load_state_dict({k[len("model.embed_vision."):]: v for k, v in sd.items() if k.startswith("model.embed_vision.")}, strict=True)
-        out_v = vt(pixel_values=pix, pixel_position_ids=pos_ids).last_hidden_state
-        proj_v = ev(out_v).detach().float()
-        del vt, ev
-        return proj_v
-
-    y_ref = _run_vis(ref_sd)
-    y_q = _run_vis(q_sd)
-    vis_cos = float(F.cosine_similarity(y_q.reshape(-1, y_q.shape[-1]), y_ref.reshape(-1, y_ref.shape[-1]), dim=-1).mean().item())
-    del ref_sd, q_sd, y_ref, y_q, pix, pos_ids
-    torch.cuda.empty_cache()
-
-    def _mat_bytes(m: Dict[str, Any]) -> int:
-        inv_b = int(m["inv_s"].nbytes) if m.get("inv_s") is not None else 0
-        lr_t = m.get("lr_tuple")
-        lr_b = sum(int(a.nbytes) for a in lr_t) if lr_t is not None else 0
-        return int(m["pbytes"].size) + inv_b + lr_b
-
-    vis_bytes = sum(_mat_bytes(m) for m in vis_mats) + sum(int(v.size * 4) for _, v in vis_norms)
-    metrics = {
-        "n_mats": len(vis_mats), "n_norms": len(vis_norms),
-        "bytes": vis_bytes, "gib": round(vis_bytes / (1024**3), 4),
-        "vis_cos": round(vis_cos, 6), "elapsed_s": round(time.time() - t0, 2),
-    }
-    print(f"[V17 Vision 27L 3b_gauss] mats={len(vis_mats)} norms={len(vis_norms)} size={metrics['gib']:.4f} GiB vis_cos={vis_cos:.6f} ({metrics['elapsed_s']}s)", flush=True)
-    if vis_cos < 0.975:
-        raise RuntimeError(f"[V17 Vision FAIL-CLOSED] vis_cos={vis_cos:.6f} < 0.975 threshold!")
-    return vis_norms, vis_mats, metrics
 
 
 @torch.no_grad()
@@ -1302,7 +1091,10 @@ def pack_v17_t16c(
                     nb_out, asym, True, prec["pbytes"], prec.get("inv_s"), prec.get("lr_tuple"),
                 )
         for vm in vis_mats:
-            nb_base, asym = p3.MODE_TO_T16C[int(vm["mode_i"])]
+            if "n_bits" in vm:
+                nb_base, asym = int(vm["n_bits"]), bool(vm.get("is_asym", False))
+            else:
+                nb_base, asym = p3.MODE_TO_T16C[int(vm["mode_i"])]
             nb_out = nb_base | (p3.T16C_COLBLOCK_BIT if vm.get("is_cb", False) else 0)
             pos = p3._write_mat_record(
                 fp, pos, str(vm["name"]),
@@ -2090,12 +1882,23 @@ def _selftest() -> int:
                 emb_fq_pb, emb_fq_eff = pack_embed_3b_gauss(w_fq_t, 64, h64, lib_fq_t, dev, chunk_rows=32)
                 cos_efq = float(F.cosine_similarity(w_fq_t.reshape(-1), emb_fq_eff.float().reshape(-1), dim=0).item())
                 assert emb_fq_pb.ndim == 1 and cos_efq > 0.90, f"fast_quant embed parity failed: cos={cos_efq:.4f}"
-            v_mats = [{"name": "model.vision_tower.patch_embedder.input_proj.weight", "do": 64, "di": 64, "bsize": 64, "mode_i": 6, "is_cb": False, "has_fwht": True, "pbytes": v_pb, "inv_s": v_inv, "lr_tuple": v_lr}]
+            w_vt = torch.randn((64, 64)) * 0.1
+            q8_pb, q8_rec = v17v.pack_q8_sym_fwht_gpu(w_vt, 64, h64)
+            q8_dec = v17v.decode_vis_t16c_mat(q8_pb, 64, 64, 64, 8, h64)
+            assert len(q8_pb) == len(pa.pack_chunk_sym8_tile16(w_vt.numpy(), block_size=64, has_fwht=True))
+            assert float(F.cosine_similarity(q8_rec.reshape(-1), q8_dec.reshape(-1), dim=0).item()) >= 0.999999
+            v4_pb, v4_lr, v4_rec = v17v.pack_4b_lloyd_svd_fwht_gpu(w_vt, 64, h64, lr_rank=8)
+            v4_dec = v17v.decode_vis_t16c_mat(v4_pb, 64, 64, 64, 4, h64, lr_tuple=v4_lr)
+            assert float(F.cosine_similarity(v4_rec.reshape(-1), v4_dec.reshape(-1), dim=0).item()) >= 0.999999
+            v_mats = [
+                {"name": "model.vision_tower.patch_embedder.input_proj.weight", "do": 64, "di": 64, "bsize": 64, "n_bits": 8, "is_asym": False, "is_cb": False, "has_fwht": True, "pbytes": q8_pb, "inv_s": None, "lr_tuple": None},
+                {"name": "model.vision_tower.encoder.layers.2.self_attn.q_proj.linear.weight", "do": 64, "di": 64, "bsize": 64, "n_bits": 4, "is_asym": False, "is_cb": False, "has_fwht": True, "pbytes": v4_pb, "inv_s": None, "lr_tuple": v4_lr},
+            ]
             v_norms = [("model.vision_tower.std_bias", np.zeros(64, dtype="<f4"))]
             t16c_p = tmp_dir / "tiny_v17.t16c"
             nn_c, nm_c, nb_c = pack_v17_t16c([lyr0], torch.ones(64), emb_pb, cfg_t, t16c_p, vis_norms=v_norms, vis_mats=v_mats, bsize=64)
             ver = sdc.verify_t16c_file(t16c_p)
-            assert ver["n_mats"] == 9 and ver["colblock_mats"] == 7 and nn_c == 9 and nm_c == 9
+            assert ver["n_mats"] == 10 and ver["colblock_mats"] == 7 and nn_c == 9 and nm_c == 10
             sha_m = v14.write_sha256_manifest(tmp_dir, [t16c_p], manifest_name="SHA256SUMS_V17.txt")
             assert sha_m.is_file() and t16c_p.name in sha_m.read_text(encoding="utf-8")
             print(f"[Gate 4 PASS] V17 `.t16c` roundtrip verified ({nb_c} B, {nm_c} mats, 7 COLBLOCK incl. VQ16)", flush=True)
@@ -2103,16 +1906,16 @@ def _selftest() -> int:
             failures += 1
             print(f"[Gate 4 FAIL] {e}", flush=True)
 
-        # Gate 5: Full 56L + 27L Vision + Embed byte budget for VQ16 (<= 4.85 GiB) & VQ8 (<= 5.55 GiB)
+        # Gate 5: Full 56L + 27L Hybrid/Q8 Vision + Embed byte budget for VQ16 & VQ8
         try:
             bgt16 = compute_v17_byte_budget(noncore_mlp_mode="vq16")
             bgt8 = compute_v17_byte_budget(noncore_mlp_mode="vq8")
             assert bgt16["intact_layers"] == 56 and bgt16["null_layers"] == 4
-            assert bgt16["text_gib"] <= 4.65 and bgt16["total_gib"] <= 4.85, f"VQ16 budget exceeded: {bgt16}"
-            assert bgt8["text_gib"] <= 5.30 and bgt8["total_gib"] <= 5.55, f"VQ8 budget exceeded: {bgt8}"
+            assert bgt16["text_gib"] <= 4.65 and bgt16["total_gib"] <= 4.95 and bgt16["total_max_q8_gib"] <= 5.10, f"VQ16 budget exceeded: {bgt16}"
+            assert bgt8["text_gib"] <= 5.30 and bgt8["total_gib"] <= 5.65 and bgt8["total_max_q8_gib"] <= 5.85, f"VQ8 budget exceeded: {bgt8}"
             print(
-                f"[Gate 5 PASS] Byte budget verified | VQ16: {bgt16['text_gib']:.4f} text / {bgt16['total_gib']:.4f} GiB full "
-                f"| VQ8: {bgt8['text_gib']:.4f} text / {bgt8['total_gib']:.4f} GiB full",
+                f"[Gate 5 PASS] Byte budget verified | VQ16: {bgt16['text_gib']:.4f} text / {bgt16['total_gib']:.4f}..{bgt16['total_max_q8_gib']:.4f} GiB full "
+                f"| VQ8: {bgt8['text_gib']:.4f} text / {bgt8['total_gib']:.4f}..{bgt8['total_max_q8_gib']:.4f} GiB full",
                 flush=True,
             )
         except Exception as e:
