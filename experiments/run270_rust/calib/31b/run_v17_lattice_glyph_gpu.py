@@ -45,7 +45,7 @@ import spatial_district_converter as sdc  # noqa: E402
 import train_c8d_pattern_bank as c8d  # noqa: E402
 import vq_codebooks as vqc  # noqa: E402
 
-V17_REVISION = "v17_0_lattice_glyph_core56_vq8_vq4_tern5_vis27_ee"
+V17_REVISION = "v17_1_lattice_glyph_core56_vq16_vq8_vq4_tern5_vis27_ee"
 V17_BLOCK_SIZE = 256
 V17_NULL_LAYERS: Tuple[int, ...] = (16, 18, 40, 45)
 V17_NULL_SET = frozenset(V17_NULL_LAYERS)
@@ -71,7 +71,12 @@ def build_tern5_lut_np() -> np.ndarray:
 TERN5_LUT_NP = build_tern5_lut_np()
 
 
-def get_v17_proj_spec(layer_idx: int, pname: str, bsize: int = V17_BLOCK_SIZE) -> Tuple[int, int, int, bool]:
+def get_v17_proj_spec(
+    layer_idx: int,
+    pname: str,
+    bsize: int = V17_BLOCK_SIZE,
+    noncore_mlp_mode: str = "vq16",
+) -> Tuple[int, int, int, bool]:
     """Return `(mode_i, block_size, lr_rank, is_colblock)` for V17 intact layer `layer_idx`."""
     if layer_idx in V17_NULL_SET:
         raise ValueError(f"Layer {layer_idx} is a V17 null-bypass layer")
@@ -85,10 +90,18 @@ def get_v17_proj_spec(layer_idx: int, pname: str, bsize: int = V17_BLOCK_SIZE) -
         return (1, bsize, 16, True)
     if is_attn:
         return (1, bsize, 8 if is_kv else 12, True)
+    if noncore_mlp_mode == "vq16":
+        return (9, bsize, 24, True)
     return (7, bsize, 16, True)
 
 
-def compute_v17_byte_budget(n_layers: int = 60, d_mod: int = 5376, ff: int = 21504, vocab_sz: int = 262144) -> Dict[str, Any]:
+def compute_v17_byte_budget(
+    n_layers: int = 60,
+    d_mod: int = 5376,
+    ff: int = 21504,
+    vocab_sz: int = 262144,
+    noncore_mlp_mode: str = "vq16",
+) -> Dict[str, Any]:
     """Exact `.t16c` byte accounting across 56 intact LM layers, tied 3b_gauss embed, and 27L Vision."""
     nh = 32
     bsize = V17_BLOCK_SIZE
@@ -118,7 +131,7 @@ def compute_v17_byte_budget(n_layers: int = 60, d_mod: int = 5376, ff: int = 215
         if not is_f:
             projs.append(("self_attn.v_proj", kvd, d_mod))
         for pn, do, di in projs:
-            mi, bs_p, rk, _ = get_v17_proj_spec(l_idx, pn, bsize=bsize)
+            mi, bs_p, rk, _ = get_v17_proj_spec(l_idx, pn, bsize=bsize, noncore_mlp_mode=noncore_mlp_mode)
             lm_bytes += _mb(do, di, mi, rk, bs_p)
 
     embed_bytes = p3.expected_tile16_bytes(vocab_sz, d_mod, bsize, 3 | p3.T16C_GAUSS_BIT, False) + 128
@@ -188,9 +201,9 @@ def _pack_fp16_scales_le(sc_f32: np.ndarray, n_tiles: int, n_blks: int) -> np.nd
 
 
 def pack_vq_payload(codes_u8: np.ndarray, sc_f32: np.ndarray, do: int, di: int, bsize: int, mode_i: int, is_cb: bool) -> bytes:
-    """Pack VQ8_256 (`mode_i=7`) or VQ4_256 (`mode_i=8`) codes & scales matching `t16c.rs` byte-for-byte."""
+    """Pack VQ8_256 (`mode_i=7`), VQ4_256 (`mode_i=8`), or VQ16_256 (`mode_i=9`) codes & scales matching `t16c.rs`."""
     nb_m, asym_m = p3.MODE_TO_T16C[mode_i]
-    vq_dim = 8 if mode_i == 7 else 4
+    vq_dim = 8 if mode_i == 7 else (4 if mode_i == 8 else 16)
     n_groups = bsize // vq_dim
     n_tiles = (do + 15) // 16
     n_blks = di // bsize
@@ -227,6 +240,9 @@ def pack_tern5_payload(trits_i8: np.ndarray, sc_f32: np.ndarray, do: int, di: in
     return sdc.transpose_colblock_bytes(raw_b, do, di, bsize, nb_m, asym_m, to_colblock=True) if is_cb else raw_b
 
 
+_LUT16_CACHE: Dict[str, torch.Tensor] = {}
+
+
 @torch.no_grad()
 def unpack_v17_proj_weight(
     prec: Dict[str, Any],
@@ -235,6 +251,7 @@ def unpack_v17_proj_weight(
     lut4_gpu: torch.Tensor,
     tern5_gpu: torch.Tensor,
     device: torch.device,
+    lut16_gpu: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Reconstruct exact `[d_out, d_in]` FP32 weight directly from packed `.t16c` bytes + inv_s + INT8 LR."""
     do, di, bsize, mode_i = int(prec["do"]), int(prec["di"]), int(prec["bsize"]), int(prec["mode_i"])
@@ -250,10 +267,21 @@ def unpack_v17_proj_weight(
     sc_f16 = np.frombuffer(np.ascontiguousarray(arr[:, :, :32]).tobytes(), dtype="<f2").reshape(n_tiles, n_blks, 16)
     sc = torch.from_numpy(np.ascontiguousarray(sc_f16.transpose(0, 2, 1)).reshape(n_tiles * 16, n_blks)[:do].astype(np.float32)).to(device)
 
-    if mode_i in (7, 8):
-        vq_dim = 8 if mode_i == 7 else 4
+    if mode_i in (7, 8, 9):
+        vq_dim = 8 if mode_i == 7 else (4 if mode_i == 8 else 16)
         n_groups = bsize // vq_dim
-        lut = lut8_gpu if mode_i == 7 else lut4_gpu
+        if mode_i == 7:
+            lut = lut8_gpu
+        elif mode_i == 8:
+            lut = lut4_gpu
+        else:
+            if lut16_gpu is not None:
+                lut = lut16_gpu
+            else:
+                dk = str(device)
+                if dk not in _LUT16_CACHE:
+                    _LUT16_CACHE[dk] = torch.from_numpy(vqc.VQ16_HALF_LUT).to(device=device, dtype=torch.float32)
+                lut = _LUT16_CACHE[dk]
         codes_np = np.ascontiguousarray(arr[:, :, 32:].reshape(n_tiles, n_blks, 16, n_groups).transpose(0, 2, 1, 3)).reshape(
             n_tiles * 16, n_blks, n_groups
         )[:do]
@@ -316,14 +344,15 @@ def quantize_vq_gptq_gpu(
     x_eval: Optional[torch.Tensor] = None,
     is_cb: bool = True,
 ) -> Tuple[Dict[str, Any], torch.Tensor]:
-    """Native PyTorch Cholesky Block-GPTQ quantizer for VQ8_256 (`mode_i=7`) and VQ4_256 (`mode_i=8`)."""
-    assert mode_i in (7, 8), f"Expected mode_i in (7, 8), got {mode_i}"
+    """Native PyTorch Cholesky Block-GPTQ quantizer for VQ8_256 (`mode_i=7`), VQ4_256 (`mode_i=8`), VQ16_256 (`mode_i=9`)."""
+    assert mode_i in (7, 8, 9), f"Expected mode_i in (7, 8, 9), got {mode_i}"
     dev = w_f32.device
     do, di = int(w_f32.shape[0]), int(w_f32.shape[1])
     n_blks = di // bsize
-    vq_dim = 8 if mode_i == 7 else 4
+    vq_dim = 8 if mode_i == 7 else (4 if mode_i == 8 else 16)
     n_groups = bsize // vq_dim
-    lut = torch.from_numpy(vqc.VQ8_HALF_LUT if mode_i == 7 else vqc.VQ4_HALF_LUT).to(device=dev, dtype=torch.float32)
+    lut_np = vqc.VQ8_HALF_LUT if mode_i == 7 else (vqc.VQ4_HALF_LUT if mode_i == 8 else vqc.VQ16_HALF_LUT)
+    lut = torch.from_numpy(lut_np).to(device=dev, dtype=torch.float32)
     lut_n2 = (lut * lut).sum(dim=1).view(1, 1, 128)
 
     xr = x_rms_vec.to(device=dev, dtype=torch.float32).clamp(min=1e-4)
@@ -1176,8 +1205,9 @@ def _quantize_v17_layer_sequential(
     device: torch.device,
     bsize: int = V17_BLOCK_SIZE,
     batch_size: int = 4,
+    noncore_mlp_mode: str = "vq16",
 ) -> Tuple[Dict[str, Any], torch.Tensor, Dict[str, Any]]:
-    """Error-compensated sequential Cholesky Block-GPTQ for one intact V17 layer (`VQ8`/`VQ4`/`5-trit`)."""
+    """Error-compensated sequential Cholesky Block-GPTQ for one intact V17 layer (`VQ16`/`VQ8`/`VQ4`/`5-trit`)."""
     t0 = time.time()
     is_f = cfg["layer_types"][li] == "full_attention"
     nh = int(cfg["nh"])
@@ -1203,8 +1233,8 @@ def _quantize_v17_layer_sequential(
     g_qn_d, g_kn_d, ls_d = g_qn.to(device), g_kn.to(device), layer_scalar.to(device)
 
     def _q_one(pname: str, w_f32: torch.Tensor, h_blks: torch.Tensor, x_rms: torch.Tensor, x_eval: torch.Tensor) -> Tuple[Dict[str, Any], torch.Tensor]:
-        mode_i, bs_p, lr_rk, is_cb = get_v17_proj_spec(li, pname, bsize=bsize)
-        if mode_i in (7, 8):
+        mode_i, bs_p, lr_rk, is_cb = get_v17_proj_spec(li, pname, bsize=bsize, noncore_mlp_mode=noncore_mlp_mode)
+        if mode_i in (7, 8, 9):
             return quantize_vq_gptq_gpu(w_f32, x_rms, mode_i, h_blks, h_gpu, bsize=bs_p, lr_rank=lr_rk, x_eval=x_eval, is_cb=is_cb)
         return quantize_tern5_gptq_gpu(w_f32, x_rms, h_blks, h_gpu, bsize=bs_p, lr_rank=lr_rk, x_eval=x_eval, is_cb=is_cb)
 
@@ -1290,6 +1320,27 @@ def _quantize_v17_layer_sequential(
 
     rec_g, wg_eff = _q_one("mlp.gate_proj", wg_perm, h_mlp, rms_mlp, xe_mlp)
     projs["mlp.gate_proj"] = rec_g
+    h2h_bench: Optional[Dict[str, Any]] = None
+    if li == 1:
+        vx_b = xe_mlp[: min(512, xe_mlp.shape[0])].to(device, dtype=torch.float32)
+        y_ref_b = F.linear(vx_b, wg_perm)
+        y_n2 = float((y_ref_b * y_ref_b).mean().item())
+        w_1b_b = wg_perm.sign() * wg_perm.abs().mean(dim=-1, keepdim=True)
+        y_1b = F.linear(vx_b, w_1b_b)
+        _, w_vq8_b = quantize_vq_gptq_gpu(wg_perm, rms_mlp, 7, h_mlp, h_gpu, bsize=bsize, lr_rank=16, x_eval=xe_mlp)
+        y_vq8 = F.linear(vx_b, w_vq8_b)
+        _, w_vq16_b = quantize_vq_gptq_gpu(wg_perm, rms_mlp, 9, h_mlp, h_gpu, bsize=bsize, lr_rank=24, x_eval=xe_mlp)
+        y_vq16 = F.linear(vx_b, w_vq16_b)
+        def _fm(yh: torch.Tensor) -> Dict[str, float]:
+            mse = float((y_ref_b - yh).pow(2).mean().item())
+            return {
+                "rel_mse": round(mse / max(y_n2, 1e-12), 5),
+                "func_sqnr_db": round(10.0 * math.log10(max(y_n2, 1e-12) / max(mse, 1e-12)), 2),
+                "out_cos": round(float(F.cosine_similarity(y_ref_b, yh, dim=-1).mean().item()), 5),
+            }
+        h2h_bench = {"scalar_1bit_1.00bpw": _fm(y_1b), "vq8_gptq_lr16_1.09bpw": _fm(y_vq8), "vq16_gptq_lr24_0.61bpw": _fm(y_vq16)}
+        print(f"[V17 L01 Semantic Head-to-Head (mlp.gate_proj)] {json.dumps(h2h_bench)}", flush=True)
+        del vx_b, y_ref_b, w_1b_b, y_1b, w_vq8_b, y_vq8, w_vq16_b, y_vq16
     del wg_perm
     rec_u, wu_eff = _q_one("mlp.up_proj", wu_perm, h_mlp, rms_mlp, xe_mlp)
     projs["mlp.up_proj"] = rec_u
@@ -1327,6 +1378,8 @@ def _quantize_v17_layer_sequential(
         "projs": projs,
     }
     stats = {"layer": li, "elapsed_s": round(time.time() - t0, 2), "modes": {k: v["mode_i"] for k, v in projs.items()}}
+    if h2h_bench is not None:
+        stats["layer1_semantic_head_to_head"] = h2h_bench
     return lyr_rec, X_nxt, stats
 
 
@@ -1345,10 +1398,11 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
     teacher_id, backend = v14.select_runtime_profile(args.teacher_model, args.backend, vram_gb)
     mem_kb = int([l.split()[1] for l in Path("/proc/meminfo").read_text().splitlines() if l.startswith("MemTotal:")][0])
     sys_ram_gb = mem_kb / (1024**2)
-    budget = compute_v17_byte_budget()
+    budget = compute_v17_byte_budget(noncore_mlp_mode=args.noncore_mlp_mode)
     print(
         f"[V17] GPU={gpu_name} ({vram_gb:.2f} GiB) | RAM={sys_ram_gb:.1f} GiB | "
-        f"Intact=56L Null={V17_NULL_LAYERS} | Budget={budget['text_gib']:.4f} GiB text / {budget['total_gib']:.4f} GiB full",
+        f"Intact=56L Null={V17_NULL_LAYERS} | NonCoreMLP={args.noncore_mlp_mode} | "
+        f"Budget={budget['text_gib']:.4f} GiB text / {budget['total_gib']:.4f} GiB full",
         flush=True,
     )
 
@@ -1443,7 +1497,8 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
         cs_r, sn_r = (cs_g, sn_g) if is_f else (cs_s, sn_s)
         lyr_gpu = hf_layers[li].to(device)
         lyr_rec, X_cur, st = _quantize_v17_layer_sequential(
-            li, lyr_gpu, X_cur, cfg, cs_r, sn_r, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, device, bsize=V17_BLOCK_SIZE,
+            li, lyr_gpu, X_cur, cfg, cs_r, sn_r, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, device,
+            bsize=V17_BLOCK_SIZE, noncore_mlp_mode=args.noncore_mlp_mode,
         )
         del lyr_gpu
         q_layers.append(lyr_rec)
@@ -1531,12 +1586,14 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
     )
     exported_files.append(t16c_p.name)
 
+    l1_h2h = next((st["layer1_semantic_head_to_head"] for st in layer_logs if "layer1_semantic_head_to_head" in st), None)
     report = {
         "revision": V17_REVISION, "gpu": gpu_name, "vram_gib": round(vram_gb, 2), "sys_ram_gib": round(sys_ram_gb, 1),
-        "teacher_id": teacher_id, "backend": active_backend,
+        "teacher_id": teacher_id, "backend": active_backend, "noncore_mlp_mode": args.noncore_mlp_mode,
         "codebooks_sha256": vqc.VQ_CODEBOOKS_SHA256,
         "null_layers": list(V17_NULL_LAYERS), "intact_layers": len(q_layers),
         "parity_l0_l5_cos": round(parity_cos, 6), "hf_already_capped": hf_already_capped,
+        "layer1_semantic_head_to_head": l1_h2h,
         "corpus": corpus_stats, "vision": vis_metrics, "budget_est": budget,
         "t16c": {"file": t16c_p.name, "bytes": t16c_bytes, "gib": round(t16c_bytes / (1024**3), 4), "n_norms": n_norms, "n_mats": n_mats},
         "gate1_val": g1_val, "gate1_samples": g1_samples,
@@ -1576,12 +1633,13 @@ def _selftest() -> int:
     h64 = torch.from_numpy(pa.make_sylvester_hadamard(bsize)).float()
     lut8 = torch.from_numpy(vqc.VQ8_HALF_LUT).float()
     lut4 = torch.from_numpy(vqc.VQ4_HALF_LUT).float()
+    lut16 = torch.from_numpy(vqc.VQ16_HALF_LUT).float()
     t5lut = torch.from_numpy(TERN5_LUT_NP).float()
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
 
-        # Gate 1: Codebook SHA-256 + Gaussian SQNR (VQ8 >= 4.85 dB, VQ4 >= 10.0 dB)
+        # Gate 1: Codebook SHA-256 + Gaussian SQNR (VQ8 >= 4.85, VQ4 >= 10.0, VQ16 >= 2.20 dB)
         try:
             assert vqc.verify_codebooks_sha256(), "VQ codebooks SHA-256 mismatch!"
             g8 = torch.randn((4096, 8))
@@ -1594,20 +1652,25 @@ def _selftest() -> int:
             i4 = (2.0 * d4.abs() - (lut4 * lut4).sum(1)).argmax(dim=-1)
             q4 = torch.where(d4.gather(1, i4[:, None]).squeeze(1) < 0, -1.0, 1.0)[:, None] * lut4[i4]
             sqnr4 = 10.0 * math.log10(float((g4 * g4).sum() / (g4 - q4).pow(2).sum()))
-            assert sqnr8 >= 4.85 and sqnr4 >= 10.0, f"SQNR too low: sqnr8={sqnr8:.3f}, sqnr4={sqnr4:.3f}"
-            print(f"[Gate 1 PASS] VQ codebooks SHA-256 verified | SQNR VQ8={sqnr8:.2f} dB, VQ4={sqnr4:.2f} dB", flush=True)
+            g16 = torch.randn((4096, 16))
+            d16 = g16 @ lut16.T
+            i16 = (2.0 * d16.abs() - (lut16 * lut16).sum(1)).argmax(dim=-1)
+            q16 = torch.where(d16.gather(1, i16[:, None]).squeeze(1) < 0, -1.0, 1.0)[:, None] * lut16[i16]
+            sqnr16 = 10.0 * math.log10(float((g16 * g16).sum() / (g16 - q16).pow(2).sum()))
+            assert sqnr8 >= 4.85 and sqnr4 >= 10.0 and sqnr16 >= 2.20, f"SQNR low: {sqnr8:.3f}, {sqnr4:.3f}, {sqnr16:.3f}"
+            print(f"[Gate 1 PASS] VQ SHA-256 verified | SQNR VQ8={sqnr8:.2f} dB, VQ4={sqnr4:.2f} dB, VQ16={sqnr16:.2f} dB", flush=True)
         except Exception as e:
             failures += 1
             print(f"[Gate 1 FAIL] {e}", flush=True)
 
-        # Gate 2: VQ8 Group-8 & 5-trit Cholesky Block-GPTQ strictly beat RTN & 1-bit on correlated H
+        # Gate 2: Block-GPTQ beats RTN (VQ8 & VQ16) & VQ16+Semantic-LR beats 1-bit on correlated semantic H
         try:
             di = 128
             do = 32
             w_syn = torch.randn((do, di)) * 0.08
-            z_lat = torch.randn((256, 32))
-            mix = torch.randn((32, di)) * 0.5
-            x_corr = z_lat @ mix + torch.randn((256, di)) * 0.12
+            z_lat = torch.randn((256, 16))
+            mix = torch.randn((16, di)) * 0.6
+            x_corr = z_lat @ mix + torch.randn((256, di)) * 0.10
             x_rms = torch.sqrt((x_corr * x_corr).mean(dim=0).clamp(min=1e-6))
             h_full = (x_corr.T @ x_corr) / float(x_corr.shape[0])
             acc = _BlockHessAccum(di, bsize, dev)
@@ -1618,22 +1681,27 @@ def _selftest() -> int:
             y_ref = x_corr @ w_syn.T
             _, w_vq8_gptq = quantize_vq_gptq_gpu(w_syn, x_rms, 7, h_3d, h64, bsize=bsize, lr_rank=0, x_eval=None)
             _, w_vq8_rtn = quantize_vq_gptq_gpu(w_syn, x_rms, 7, None, h64, bsize=bsize, lr_rank=0, x_eval=None)
-            e_vq8_g = float((y_ref - x_corr @ w_vq8_gptq.T).pow(2).mean().item())
-            e_vq8_r = float((y_ref - x_corr @ w_vq8_rtn.T).pow(2).mean().item())
-            ratio_vq8 = e_vq8_g / max(e_vq8_r, 1e-12)
+            ratio_vq8 = float((y_ref - x_corr @ w_vq8_gptq.T).pow(2).mean().item()) / max(float((y_ref - x_corr @ w_vq8_rtn.T).pow(2).mean().item()), 1e-12)
 
+            _, w_vq16_sem = quantize_vq_gptq_gpu(w_syn, x_rms, 9, h_3d, h64, bsize=bsize, lr_rank=8, x_eval=x_corr)
             _, w_t5 = quantize_tern5_gptq_gpu(w_syn, x_rms, h_3d, h64, bsize=bsize, lr_rank=0, x_eval=None)
             w_1b = w_syn.sign() * w_syn.abs().mean(dim=-1, keepdim=True)
-            e_t5 = float((y_ref - x_corr @ w_t5.T).pow(2).mean().item())
             e_1b = float((y_ref - x_corr @ w_1b.T).pow(2).mean().item())
-            ratio_t5 = e_t5 / max(e_1b, 1e-12)
-            assert ratio_vq8 < 0.96 and ratio_t5 < 0.70, f"GPTQ ratios failed: vq8={ratio_vq8:.4f}, t5={ratio_t5:.4f}"
-            print(f"[Gate 2 PASS] Block-GPTQ beats RTN (VQ8 ratio={ratio_vq8:.4f}) & 1-bit (5-trit ratio={ratio_t5:.4f})", flush=True)
+            ratio_vq16_vs_1b = float((y_ref - x_corr @ w_vq16_sem.T).pow(2).mean().item()) / max(e_1b, 1e-12)
+            ratio_t5 = float((y_ref - x_corr @ w_t5.T).pow(2).mean().item()) / max(e_1b, 1e-12)
+            assert ratio_vq8 < 0.96 and ratio_t5 < 0.70 and ratio_vq16_vs_1b < 0.85, (
+                f"GPTQ ratios failed: vq8={ratio_vq8:.4f}, t5={ratio_t5:.4f}, vq16_vs_1b={ratio_vq16_vs_1b:.4f}"
+            )
+            print(
+                f"[Gate 2 PASS] Block-GPTQ beats RTN (VQ8={ratio_vq8:.4f}) & 1-bit "
+                f"(VQ16+SemLR={ratio_vq16_vs_1b:.4f}x, 5-trit={ratio_t5:.4f}x)",
+                flush=True,
+            )
         except Exception as e:
             failures += 1
             print(f"[Gate 2 FAIL] {e}", flush=True)
 
-        # Gate 3: Exact pack -> unpack -> matmul parity (cos >= 0.999999) for VQ8, VQ4, 5-trit
+        # Gate 3: Exact pack -> unpack -> matmul parity (cos >= 0.999999) for VQ8, VQ4, VQ16, 5-trit
         try:
             x_m = torch.randn((16, 128))
             xr_m = torch.ones((128,))
@@ -1641,26 +1709,27 @@ def _selftest() -> int:
             for tag, fn in (
                 ("VQ8_256", lambda: quantize_vq_gptq_gpu(w_m, xr_m, 7, None, h64, bsize=bsize, lr_rank=4, x_eval=x_m, is_cb=True)),
                 ("VQ4_256", lambda: quantize_vq_gptq_gpu(w_m, xr_m, 8, None, h64, bsize=bsize, lr_rank=4, x_eval=x_m, is_cb=True)),
+                ("VQ16_256", lambda: quantize_vq_gptq_gpu(w_m, xr_m, 9, None, h64, bsize=bsize, lr_rank=4, x_eval=x_m, is_cb=True)),
                 ("5-trit", lambda: quantize_tern5_gptq_gpu(w_m, xr_m, None, h64, bsize=bsize, lr_rank=4, x_eval=x_m, is_cb=True)),
             ):
                 rec, w_eff = fn()
-                w_unp = unpack_v17_proj_weight(rec, h64, lut8, lut4, t5lut, dev)
+                w_unp = unpack_v17_proj_weight(rec, h64, lut8, lut4, t5lut, dev, lut16_gpu=lut16)
                 cos_m = float(F.cosine_similarity((x_m @ w_unp.T).reshape(-1), (x_m @ w_eff.T).reshape(-1), dim=0).item())
                 assert cos_m >= 0.999999, f"{tag} unpack parity failed: cos={cos_m:.7f}"
-            print("[Gate 3 PASS] Exact COLBLOCK pack->unpack->matmul parity >= 0.999999 (VQ8, VQ4, 5-trit)", flush=True)
+            print("[Gate 3 PASS] Exact COLBLOCK pack->unpack->matmul parity >= 0.999999 (VQ8, VQ4, VQ16, 5-trit)", flush=True)
         except Exception as e:
             failures += 1
             print(f"[Gate 3 FAIL] {e}", flush=True)
 
-        # Gate 4: `.t16c` roundtrip with `sdc.verify_t16c_file` (VQ8 + VQ4 + 5-trit + 3b_gauss embed + tiny vision)
+        # Gate 4: `.t16c` roundtrip with `sdc.verify_t16c_file` (VQ16 + VQ8 + VQ4 + 5-trit + 3b_gauss embed + tiny vision)
         try:
             cfg_t = {"d_mod": 64, "vocab_size": 128, "n_layers": 2, "ff": 128}
             emb_pb, _ = _pack_3b_gauss_matrix(torch.randn((128, 64)) * 0.1, 64, h64, None, dev)
             r_vq8, _ = quantize_vq_gptq_gpu(torch.randn((64, 64)) * 0.1, torch.ones(64), 7, None, h64, bsize=64, is_cb=True)
             r_vq4, _ = quantize_vq_gptq_gpu(torch.randn((64, 64)) * 0.1, torch.ones(64), 8, None, h64, bsize=64, is_cb=True)
             r_t5, _ = quantize_tern5_gptq_gpu(torch.randn((64, 64)) * 0.1, torch.ones(64), None, h64, bsize=64, is_cb=True)
-            r_m, _ = quantize_vq_gptq_gpu(torch.randn((128, 64)) * 0.1, torch.ones(64), 7, None, h64, bsize=64, is_cb=True)
-            r_d, _ = quantize_vq_gptq_gpu(torch.randn((64, 128)) * 0.1, torch.ones(128), 7, None, h64, bsize=64, is_cb=True)
+            r_m, _ = quantize_vq_gptq_gpu(torch.randn((128, 64)) * 0.1, torch.ones(64), 9, None, h64, bsize=64, is_cb=True)
+            r_d, _ = quantize_vq_gptq_gpu(torch.randn((64, 128)) * 0.1, torch.ones(128), 9, None, h64, bsize=64, is_cb=True)
             lyr0 = {
                 "layer_idx": 0, "is_full": False,
                 "g_in": torch.ones(64), "g_pa": torch.ones(64), "g_pf": torch.ones(64), "g_pff": torch.ones(64),
@@ -1677,22 +1746,28 @@ def _selftest() -> int:
             nn_c, nm_c, nb_c = pack_v17_t16c([lyr0], torch.ones(64), emb_pb, cfg_t, t16c_p, vis_norms=v_norms, vis_mats=v_mats, bsize=64)
             ver = sdc.verify_t16c_file(t16c_p)
             assert ver["n_mats"] == 9 and ver["colblock_mats"] == 7 and nn_c == 9 and nm_c == 9
-            print(f"[Gate 4 PASS] V17 `.t16c` roundtrip verified ({nb_c} B, {nm_c} mats, 7 COLBLOCK)", flush=True)
+            print(f"[Gate 4 PASS] V17 `.t16c` roundtrip verified ({nb_c} B, {nm_c} mats, 7 COLBLOCK incl. VQ16)", flush=True)
         except Exception as e:
             failures += 1
             print(f"[Gate 4 FAIL] {e}", flush=True)
 
-        # Gate 5: Full 56L + 27L Vision + Embed byte budget <= 5.55 GiB (text-only <= 5.30 GiB)
+        # Gate 5: Full 56L + 27L Vision + Embed byte budget for VQ16 (<= 4.85 GiB) & VQ8 (<= 5.55 GiB)
         try:
-            bgt = compute_v17_byte_budget()
-            assert bgt["intact_layers"] == 56 and bgt["null_layers"] == 4
-            assert bgt["text_gib"] <= 5.30 and bgt["total_gib"] <= 5.55, f"Budget exceeded: {bgt}"
-            print(f"[Gate 5 PASS] Byte budget verified: text={bgt['text_gib']:.4f} GiB <= 5.30, full={bgt['total_gib']:.4f} GiB <= 5.55", flush=True)
+            bgt16 = compute_v17_byte_budget(noncore_mlp_mode="vq16")
+            bgt8 = compute_v17_byte_budget(noncore_mlp_mode="vq8")
+            assert bgt16["intact_layers"] == 56 and bgt16["null_layers"] == 4
+            assert bgt16["text_gib"] <= 4.65 and bgt16["total_gib"] <= 4.85, f"VQ16 budget exceeded: {bgt16}"
+            assert bgt8["text_gib"] <= 5.30 and bgt8["total_gib"] <= 5.55, f"VQ8 budget exceeded: {bgt8}"
+            print(
+                f"[Gate 5 PASS] Byte budget verified | VQ16: {bgt16['text_gib']:.4f} text / {bgt16['total_gib']:.4f} GiB full "
+                f"| VQ8: {bgt8['text_gib']:.4f} text / {bgt8['total_gib']:.4f} GiB full",
+                flush=True,
+            )
         except Exception as e:
             failures += 1
             print(f"[Gate 5 FAIL] {e}", flush=True)
 
-        # Gate 6: Corpus decontamination + `<|channel>` template + KV-cache vs full-sequence parity
+        # Gate 6: Corpus decontamination + `<|channel>` template + KV-cache vs full-sequence parity (incl. VQ16)
         try:
             assert "<|channel>thought\n<channel|>" in v15.format_gemma4_chat_prompt("hi")
             assert not v15.is_decontaminated_text("What is the capital of France?")
@@ -1702,8 +1777,8 @@ def _selftest() -> int:
                 rq, _ = quantize_vq_gptq_gpu(torch.randn((64, 64)) * 0.1, torch.ones(64), 8, None, h64, bsize=64)
                 rk, _ = quantize_tern5_gptq_gpu(torch.randn((32, 64)) * 0.1, torch.ones(64), None, h64, bsize=64)
                 ro, _ = quantize_vq_gptq_gpu(torch.randn((64, 64)) * 0.1, torch.ones(64), 7, None, h64, bsize=64)
-                rm, _ = quantize_vq_gptq_gpu(torch.randn((128, 64)) * 0.1, torch.ones(64), 7, None, h64, bsize=64)
-                rd, _ = quantize_vq_gptq_gpu(torch.randn((64, 128)) * 0.1, torch.ones(128), 7, None, h64, bsize=64)
+                rm, _ = quantize_vq_gptq_gpu(torch.randn((128, 64)) * 0.1, torch.ones(64), 9, None, h64, bsize=64)
+                rd, _ = quantize_vq_gptq_gpu(torch.randn((64, 128)) * 0.1, torch.ones(128), 9, None, h64, bsize=64)
                 pr = {"self_attn.q_proj": rq, "self_attn.k_proj": rk, "self_attn.o_proj": ro, "mlp.gate_proj": rm, "mlp.up_proj": rm, "mlp.down_proj": rd}
                 if not is_f:
                     pr["self_attn.v_proj"] = rk
@@ -1752,6 +1827,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--post60-steps", type=int, default=250)
     ap.add_argument("--ee-steps", type=int, default=500)
     ap.add_argument("--seed", type=int, default=2026)
+    ap.add_argument("--noncore-mlp-mode", choices=["vq16", "vq8"], default="vq16")
     ap.add_argument("--skip-vision", action="store_true")
     return ap.parse_args()
 

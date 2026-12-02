@@ -8,7 +8,7 @@
 //! pure-Rust fallback so `cargo test --release` passes with zero external deps.
 
 use crate::codec::{fp16_to_f32, fp32_to_fp16};
-use crate::vq_codebooks::{VQ4_HALF_LUT, VQ8_HALF_LUT};
+use crate::vq_codebooks::{VQ16_HALF_LUT, VQ4_HALF_LUT, VQ8_HALF_LUT};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -169,6 +169,8 @@ pub fn tile16_blk_bytes(block_size: usize, n_bits: u8, is_asym: bool) -> usize {
         32 + (block_size / 8) * 16
     } else if eff_bits == 10 {
         32 + (block_size / 4) * 16
+    } else if eff_bits == 11 {
+        32 + (block_size / 16) * 16
     } else {
         let hdr_bytes = if is_asym { 64 } else { 32 };
         let plane_bytes = (block_size / 8) * 16;
@@ -186,7 +188,7 @@ pub fn expected_tile16_bytes(d_out: usize, d_in: usize, block_size: usize, n_bit
     let gauss = (n_bits & T16C_GAUSS_BIT) != 0;
     let rowmajor = (n_bits & T16C_ROWMAJOR_BIT) != 0;
     let eff_bits = n_bits & 0x1F;
-    if eff_bits == 0 || (eff_bits > 5 && !(8..=10).contains(&eff_bits)) {
+    if eff_bits == 0 || (eff_bits > 5 && !(8..=11).contains(&eff_bits)) {
         return Err(format!("invalid tile16 n_bits={n_bits}"));
     }
     if gauss && eff_bits != 2 && eff_bits != 3 {
@@ -195,7 +197,7 @@ pub fn expected_tile16_bytes(d_out: usize, d_in: usize, block_size: usize, n_bit
     if rowmajor && eff_bits > 4 {
         return Err(format!("invalid tile16 T16C_ROWMAJOR_BIT with eff_bits={eff_bits}"));
     }
-    if (eff_bits == 5 || (8..=10).contains(&eff_bits)) && is_asym {
+    if (eff_bits == 5 || (8..=11).contains(&eff_bits)) && is_asym {
         return Err(format!("invalid tile16 n_bits={n_bits} with is_asym=true"));
     }
     let n_tiles = d_out.div_ceil(16);
@@ -663,6 +665,8 @@ impl T16CMat {
             d_in / 8
         } else if eff_bits == 10 {
             d_in / 4
+        } else if eff_bits == 11 {
+            d_in / 16
         } else {
             d_in
         };
@@ -692,7 +696,7 @@ impl T16CMat {
         let rowmajor = (n_bits & T16C_ROWMAJOR_BIT) != 0;
         let max_level = if eff_bits == 5 {
             2
-        } else if (8..=10).contains(&eff_bits) {
+        } else if (8..=11).contains(&eff_bits) {
             255
         } else {
             (1u8 << eff_bits) - 1
@@ -719,8 +723,8 @@ impl T16CMat {
                         dst[off + 32 + r * 2] = bi_h[0];
                         dst[off + 32 + r * 2 + 1] = bi_h[1];
                     }
-                    if eff_bits == 9 || eff_bits == 10 {
-                        let vq_dim = if eff_bits == 9 { 8 } else { 4 };
+                    if eff_bits == 9 || eff_bits == 10 || eff_bits == 11 {
+                        let vq_dim = if eff_bits == 9 { 8 } else if eff_bits == 10 { 4 } else { 16 };
                         let n_groups = block_size / vq_dim;
                         let row_codes = &idx_u8[gr * idx_stride + blk * n_groups..gr * idx_stride + (blk + 1) * n_groups];
                         dst[off + 32 + r * n_groups..off + 32 + (r + 1) * n_groups].copy_from_slice(row_codes);
@@ -799,7 +803,7 @@ impl T16CMat {
                     dst[j] = sgn * c[j];
                 }
             }
-        } else {
+        } else if eff_bits == 10 {
             let n_groups = bsize / 4;
             for g in 0..n_groups {
                 let code = row_codes[g];
@@ -807,6 +811,17 @@ impl T16CMat {
                 let c = &VQ4_HALF_LUT[(code & 0x7F) as usize];
                 let dst = &mut w_blk[g * 4..(g + 1) * 4];
                 for j in 0..4 {
+                    dst[j] = sgn * c[j];
+                }
+            }
+        } else {
+            let n_groups = bsize / 16;
+            for g in 0..n_groups {
+                let code = row_codes[g];
+                let sgn = if (code & 0x80) != 0 { -sc } else { sc };
+                let c = &VQ16_HALF_LUT[(code & 0x7F) as usize];
+                let dst = &mut w_blk[g * 16..(g + 1) * 16];
+                for j in 0..16 {
                     dst[j] = sgn * c[j];
                 }
             }
@@ -868,8 +883,8 @@ impl T16CMat {
                     let q = src[off + 32 + c * 16 + r] as i8;
                     w_blk[c] = sc * (q as f32);
                 }
-            } else if eff_bits == 9 || eff_bits == 10 {
-                let vq_dim = if eff_bits == 9 { 8 } else { 4 };
+            } else if eff_bits == 9 || eff_bits == 10 || eff_bits == 11 {
+                let vq_dim = if eff_bits == 9 { 8 } else if eff_bits == 10 { 4 } else { 16 };
                 let n_groups = bsize / vq_dim;
                 let codes = &src[off + 32 + r * n_groups..off + 32 + (r + 1) * n_groups];
                 Self::vq_decode_block(eff_bits, codes, sc, bsize, w_blk);
@@ -982,8 +997,8 @@ impl T16CMat {
                             let q = src[off + 32 + c * 16 + r] as i8;
                             w_blk[c] = sc * (q as f32);
                         }
-                    } else if eff_bits == 9 || eff_bits == 10 {
-                        let vq_dim = if eff_bits == 9 { 8 } else { 4 };
+                    } else if eff_bits == 9 || eff_bits == 10 || eff_bits == 11 {
+                        let vq_dim = if eff_bits == 9 { 8 } else if eff_bits == 10 { 4 } else { 16 };
                         let n_groups = bsize / vq_dim;
                         let codes = &src[off + 32 + r * n_groups..off + 32 + (r + 1) * n_groups];
                         Self::vq_decode_block(eff_bits, codes, sc, bsize, &mut w_blk[..bsize]);
@@ -1994,8 +2009,8 @@ fn matmul_vq_lut_slice(
     col_blk_mask: Option<&[u8]>,
 ) -> i64 {
     let eff_bits = (n_bits_raw & 0x1F) as usize;
-    debug_assert!(eff_bits == 9 || eff_bits == 10);
-    let vq_dim = if eff_bits == 9 { 8usize } else { 4usize };
+    debug_assert!(eff_bits == 9 || eff_bits == 10 || eff_bits == 11);
+    let vq_dim = if eff_bits == 9 { 8usize } else if eff_bits == 10 { 4usize } else { 16usize };
     let n_groups = bsize / vq_dim;
     let n_blks = d_in / bsize;
     let n_tiles = d_out.div_ceil(16);
@@ -2038,12 +2053,23 @@ fn matmul_vq_lut_slice(
                         dst_g[c] = d;
                         dst_g[128 + c] = -d;
                     }
-                } else {
+                } else if eff_bits == 10 {
                     let xg = &xb[g * 4..(g + 1) * 4];
                     let (x0, x1, x2, x3) = (xg[0], xg[1], xg[2], xg[3]);
                     for c in 0..128 {
                         let ct = &VQ4_HALF_LUT[c];
                         let d = ct[0] * x0 + ct[1] * x1 + ct[2] * x2 + ct[3] * x3;
+                        dst_g[c] = d;
+                        dst_g[128 + c] = -d;
+                    }
+                } else {
+                    let xg = &xb[g * 16..(g + 1) * 16];
+                    for c in 0..128 {
+                        let ct = &VQ16_HALF_LUT[c];
+                        let mut d = 0.0f32;
+                        for j in 0..16 {
+                            d += ct[j] * xg[j];
+                        }
                         dst_g[c] = d;
                         dst_g[128 + c] = -d;
                     }
@@ -2140,7 +2166,7 @@ fn matmul_tilemajor_slice(
     let mut y = vec![0f32; k_tokens * d_out];
     let eff_bits = n_bits_tile & 0x1F;
     let mut skipped: i64 = 0;
-    if eff_bits == 9 || eff_bits == 10 {
+    if eff_bits == 9 || eff_bits == 10 || eff_bits == 11 {
         skipped = matmul_vq_lut_slice(
             packed_slice,
             d_out,
@@ -2230,7 +2256,7 @@ fn matmul_rust_slice(
     let is_colblock = (n_bits_raw & T16C_COLBLOCK_BIT) != 0;
     let rowmajor = (n_bits_raw & T16C_ROWMAJOR_BIT) != 0;
     let eff_bits = (n_bits_raw & 0x1F) as usize;
-    if eff_bits == 9 || eff_bits == 10 {
+    if eff_bits == 9 || eff_bits == 10 || eff_bits == 11 {
         return matmul_vq_lut_slice(
             packed,
             d_out,
@@ -2376,7 +2402,7 @@ fn matmul_rust_sparse_slice(
     let is_colblock = (n_bits_raw & T16C_COLBLOCK_BIT) != 0;
     let rowmajor = (n_bits_raw & T16C_ROWMAJOR_BIT) != 0;
     let eff_bits = (n_bits_raw & 0x1F) as usize;
-    if eff_bits == 9 || eff_bits == 10 {
+    if eff_bits == 9 || eff_bits == 10 || eff_bits == 11 {
         return matmul_vq_lut_slice(
             packed,
             d_out,
@@ -4628,6 +4654,11 @@ mod tests {
                 h.update(&v.to_le_bytes());
             }
         }
+        for row in &crate::vq_codebooks::VQ16_HALF_LUT {
+            for &v in row {
+                h.update(&v.to_le_bytes());
+            }
+        }
         let got_sha: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(got_sha, crate::vq_codebooks::VQ_CODEBOOKS_SHA256);
 
@@ -4650,7 +4681,7 @@ mod tests {
         };
         let x: Vec<f32> = (0..4 * d_in).map(|i| ((i * 13 % 23) as f32 - 11.0) * 0.08).collect();
 
-        for &(eff_bits, vq_dim) in &[(9u8, 8usize), (10u8, 4usize)] {
+        for &(eff_bits, vq_dim) in &[(9u8, 8usize), (10u8, 4usize), (11u8, 16usize)] {
             for &colblock in &[false, true] {
                 let n_bits = eff_bits | if colblock { T16C_COLBLOCK_BIT } else { 0 };
                 let codes: Vec<u8> = (0..d_out * (d_in / vq_dim))

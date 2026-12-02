@@ -4,6 +4,7 @@
 Produces byte-identical `f32` lookup tables for:
   - `VQ8_HALF_LUT`: `(128, 8)` antipodal 8D centroids (`256` codewords @ 1.0625 bpw)
   - `VQ4_HALF_LUT`: `(128, 4)` antipodal 4D centroids (`256` codewords @ 2.0625 bpw)
+  - `VQ16_HALF_LUT`: `(128, 16)` antipodal 16D centroids (`256` codewords @ 0.5625 bpw)
 
 Emits:
   - `calib/31b/vq_codebooks.py`
@@ -76,16 +77,20 @@ def main() -> int:
     rng = np.random.default_rng(20260401)
     vq8 = fit_antipodal_vq(rng, n_train=131_072, dim=8, n_half=128, iters=60)
     vq4 = fit_antipodal_vq(rng, n_train=131_072, dim=4, n_half=128, iters=60)
+    vq16 = fit_antipodal_vq(rng, n_train=131_072, dim=16, n_half=128, iters=60)
 
     test_rng = np.random.default_rng(999111)
     sqnr8, cos8 = eval_sqnr(test_rng, vq8)
     sqnr4, cos4 = eval_sqnr(test_rng, vq4)
+    sqnr16, cos16 = eval_sqnr(test_rng, vq16)
     print(f"VQ8_HALF_LUT (128, 8): SQNR={sqnr8:.3f} dB, cos={cos8:.5f}")
     print(f"VQ4_HALF_LUT (128, 4): SQNR={sqnr4:.3f} dB, cos={cos4:.5f}")
+    print(f"VQ16_HALF_LUT (128, 16): SQNR={sqnr16:.3f} dB, cos={cos16:.5f}")
     assert sqnr8 >= 4.85, f"VQ8 SQNR too low: {sqnr8}"
     assert sqnr4 >= 10.00, f"VQ4 SQNR too low: {sqnr4}"
+    assert sqnr16 >= 2.20, f"VQ16 SQNR too low: {sqnr16}"
 
-    raw_bytes = vq8.astype("<f4").tobytes() + vq4.astype("<f4").tobytes()
+    raw_bytes = vq8.astype("<f4").tobytes() + vq4.astype("<f4").tobytes() + vq16.astype("<f4").tobytes()
     sha = hashlib.sha256(raw_bytes).hexdigest()
     print(f"VQ_CODEBOOKS_SHA256={sha}")
 
@@ -116,8 +121,14 @@ def main() -> int:
         lines_py.append(f"    [{vals}],")
     lines_py.append("], dtype=np.float32)")
     lines_py.append("")
+    lines_py.append("VQ16_HALF_LUT = np.array([")
+    for row in vq16:
+        vals = ", ".join(format_f32(float(x)) for x in row)
+        lines_py.append(f"    [{vals}],")
+    lines_py.append("], dtype=np.float32)")
+    lines_py.append("")
     lines_py.append("def verify_codebooks_sha256() -> str:")
-    lines_py.append('    raw = VQ8_HALF_LUT.astype("<f4").tobytes() + VQ4_HALF_LUT.astype("<f4").tobytes()')
+    lines_py.append('    raw = VQ8_HALF_LUT.astype("<f4").tobytes() + VQ4_HALF_LUT.astype("<f4").tobytes() + VQ16_HALF_LUT.astype("<f4").tobytes()')
     lines_py.append("    got = hashlib.sha256(raw).hexdigest()")
     lines_py.append('    assert got == VQ_CODEBOOKS_SHA256, f"VQ codebook SHA mismatch: {got} != {VQ_CODEBOOKS_SHA256}"')
     lines_py.append("    return got")
@@ -141,6 +152,12 @@ def main() -> int:
     lines_rs.append("")
     lines_rs.append("pub const VQ4_HALF_LUT: [[f32; 4]; 128] = [")
     for row in vq4:
+        vals = ", ".join(f"{format_f32(float(x))}f32" for x in row)
+        lines_rs.append(f"    [{vals}],")
+    lines_rs.append("];")
+    lines_rs.append("")
+    lines_rs.append("pub const VQ16_HALF_LUT: [[f32; 16]; 128] = [")
+    for row in vq16:
         vals = ", ".join(f"{format_f32(float(x))}f32" for x in row)
         lines_rs.append(f"    [{vals}],")
     lines_rs.append("];")
