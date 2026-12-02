@@ -1,0 +1,58 @@
+   Compiling run270_rust v0.2.0 (/home/astronautshe/gemma4_verify/experiments/run270_rust)
+    Finished `release` profile [optimized] target(s) in 1m 46s
+[run31b] cfg d=5376 layers=60 ff=21504 heads=32/16 global_kv=4 hd=256/512 window=1024 softcap=Some(30.0) kv_quant=Q8 kv_lod=(0, 0, 0) keep_vis=false cold_mlps=30
+[run31b] weight_source=T16C native_ffi=/home/astronautshe/gemma4_verify/experiments/run270_rust/target/release/../../../../neon_runner/libneon_stream_accelerator.so mats=410 norms=586 body_bytes=4169265312 streamed_cold_bytes=1774725120 vision_bytes=234449280 vision_deferred=true norm_bytes=5870000 embed_bytes=539492352 hybrid_qat=[] (0 B) kv_quant=Q8
+[run31b] pre-router text-only vision evicted 233680896 B (vm=(Some(4649388), Some(4649388)))
+[run31b] enabled LM-head CS pruning: sieve_frac=0.000 norms_bytes=688128
+[run31b] loaded in 10.56s pinned_layers=60/60 pinned_bytes=4175135312 embed_bytes=539492352 vm=(Some(4953484), Some(4891716))
+[run31b] prompt 51 tokens ids=[2, 105, 9731, 107, 98, 107, 106, 107, 105, 2364, 107, 236776, 9537, 532, 496, 4299, 2157, 621, 236761, 236770, 236771, 528, 2558, 236761, 669, 9537, 5384, 621, 236761, 236771, 236771, 919]
+[run31b] layer 00/60 done in 0.91s (pinned=true)
+[run31b] layer 05/60 done in 0.87s (pinned=true)
+[run31b] layer 14/60 done in 0.78s (pinned=true)
+[run31b] layer 29/60 done in 1.39s (pinned=true)
+[run31b] layer 44/60 done in 0.94s (pinned=true)
+[run31b] layer 59/60 done in 1.42s (pinned=true)
+[run31b] prefill done in 57.20s ssd_read_mb=1774.7 vm=(Some(5132440), Some(5132440))
+PREFILL_TOP5 [101:"<channel|>"(27.110), 236783:"}"(15.484), 236780:"C"(14.375), 236820:"<"(14.038), 237354:"！"(13.665)]
+[STEP 0] id=101 text="<channel|>"
+[run31b] split_reality k=1 step 0 in 8.71s vm=(Some(5246636), Some(5246636))
+[STEP 1] id=2021 text="To"
+[run31b] split_reality k=1 step 1 in 8.65s vm=(Some(5269484), Some(5269484))
+[STEP 2] id=1586 text=" find"
+[run31b] split_reality k=1 step 2 in 8.55s vm=(Some(5269484), Some(5269484))
+[SPLIT_REALITY] BIFURCATE at kv_pos=54 R+=506(" the") vs R-=855(" out")
+SPLIT_REALITY_COLLAPSE winner=Constructive reason=ResonanceMerge overturned=false steps=3 s_plus=-0.085 s_minus=-0.879 l29_cos=0.9831 l29_ham=4 committed_va=0 discarded_va=0 r_plus=" the cost of" r_minus=" out the cost"
+[STEP 3] id=506 text=" the"
+[STEP 4] id=2157 text=" cost"
+[STEP 5] id=529 text=" of"
+[STEP 6] id=506 text=" the"
+[run31b] split_reality k=1 step 6 in 8.59s vm=(Some(5269668), Some(5269668))
+[STEP 7] id=4299 text=" ball"
+[run31b] split_reality k=1 step 7 in 8.74s vm=(Some(5269668), Some(5269668))
+[STEP 8] id=236764 text=","
+[run31b] split_reality k=1 step 8 in 8.60s vm=(Some(5269668), Some(5269668))
+[STEP 9] id=692 text=" we"
+[run31b] split_reality k=1 step 9 in 8.70s vm=(Some(5269668), Some(5269668))
+[STEP 10] id=740 text=" can"
+[run31b] split_reality k=1 step 10 in 8.75s vm=(Some(5269668), Some(5269668))
+[STEP 11] id=1161 text=" use"
+[run31b] split_reality k=1 step 11 in 8.61s vm=(Some(5269668), Some(5269668))
+[STEP 12] id=496 text=" a"
+[run31b] split_reality k=1 step 12 in 8.70s vm=(Some(5269668), Some(5269668))
+[STEP 13] id=3606 text=" simple"
+[run31b] split_reality k=1 step 13 in 8.67s vm=(Some(5269668), Some(5269668))
+[STEP 14] id=4901 text=" equation"
+[run31b] split_reality k=1 step 14 in 8.69s vm=(Some(5269668), Some(5269668))
+[STEP 15] id=236787 text=":"
+[run31b] split_reality k=1 step 15 in 8.60s vm=(Some(5269668), Some(5269668))
+[STEP 16] id=107 text="\n"
+[run31b] split_reality k=1 step 16 in 8.80s vm=(Some(5269668), Some(5269668))
+[STEP 17] id=818 text="The"
+[run31b] split_reality k=1 step 17 in 8.69s vm=(Some(5269668), Some(5269668))
+[STEP 18] id=2558 text=" total"
+[run31b] split_reality k=1 step 18 in 8.57s vm=(Some(5269668), Some(5269668))
+[STEP 19] id=563 text=" is"
+GEN31B ids=[101, 2021, 1586, 506, 2157, 529, 506, 4299, 236764, 692, 740, 1161, 496, 3606, 4901, 236787, 107, 818, 2558, 563]
+GEN31B text="<channel|>To find the cost of the ball, we can use a simple equation:\nThe total is"
+KV31B mode=Q8 raw_bytes=136970240 compressed_bytes=34753280 shrink=3.94x
+MEM31B pinned_bytes=4175135312 embed_bytes=539492352 ssd_read_bytes=35494502400 cs_skipped_blocks=0 lmhead_cs_skipped_blocks=35912 prefill_s=57.20 decode_s=169.38 vm_hwm_kb=Some(5269668) vm_rss_kb=Some(5269668)
