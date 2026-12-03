@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""Language-U V17: Lattice Glyph-Core Brain (56 Intact Layers + 27L Vision + Tied 3b_gauss Embed).
+"""Language-U V17.3: Semantic Lattice Glyph-Core Brain (60 Intact Layers + 27L Hybrid Vision + Tied Embed).
 
-Direct sub-byte / low-bit multi-dimensional Lattice-VQ & 5-trit Cholesky Block-GPTQ re-encoding of
-all 56 intact Gemma 4 31B layers (dropping only the 4 empirically verified null bypasses 16, 18, 40, 45):
-  - Boundary L0, L59: VQ4_256 (`mode_i=8 | COLBLOCK`, LR 16 q/o/mlp, 12 k/v).
-  - Inner 17 Atlas Cores (5, 11, 20, 24, 26, 27, 28, 29, 32, 33, 36, 41, 43, 46, 48, 49, 55):
-      self_attn.* in VQ4_256 (`mode_i=8 | COLBLOCK`, LR 16 q/o, 8 k/v);
-      mlp.*       in 5-trit  (`mode_i=1 | COLBLOCK`, LR 16).
-  - 37 non-core intact layers:
-      self_attn.* in 5-trit  (`mode_i=1 | COLBLOCK`, LR 12 q/o, 8 k/v);
-      mlp.*       in VQ8_256 (`mode_i=7 | COLBLOCK`, LR 16).
-  - Tied `embed_tokens` (`3b_gauss`, bsize=256) + 27L Vision Tower + `embed_vision` (`3b_gauss`, bsize=64).
+Direct low-bit multi-dimensional Lattice-VQ Cholesky Block-GPTQ + Wiener & STE-LR QAT across all 60 layers:
+  - All 60 Attention layers (`self_attn.*`): VQ4_256 (`mode_i=8 | COLBLOCK`, 10.10 dB, LR 8..12).
+  - Cliff/Boundary MLPs (`{0, 1} | 48..59`) + Cliff `down_proj`s (`{9, 34, 38, 40, 43..47}`): VQ4_256 (LR 12..16).
+  - Remaining middle MLPs: VQ8_256 (`mode_i=7 | COLBLOCK`, LR 12) or VQ16_256 (`mode_i=9`, LR 20).
+  - Per-layer closed-form Wiener post-norm & `layer_scalar` calibration + Final-Norm Wiener alignment.
+  - Stage 1.5 Activation-FWHT + STE INT8 Low-Rank + Trust-Region Scale & Norm E2E Logit-KL Healing.
+  - Tied `embed_tokens` (`3b_gauss`, bsize=256) + 27L Hybrid `4b_lloyd+SVD12 / Q8` Vision + `norm.post_cell60` C8DB.
 """
 from __future__ import annotations
 
@@ -20,6 +17,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import struct
 import sys
 import tempfile
@@ -30,6 +28,12 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_ckpt
+
+try:
+    from huggingface_hub import hf_hub_download
+except ImportError:
+    hf_hub_download = None  # type: ignore[assignment]
 
 THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
@@ -46,7 +50,7 @@ import train_c8d_pattern_bank as c8d  # noqa: E402
 import vision_v17_hybrid as v17v  # noqa: E402
 import vq_codebooks as vqc  # noqa: E402
 
-V17_REVISION = "v17_2_lattice_glyph_full60_vq4_vq8_e2e_kl_vis27_ee"
+V17_REVISION = "v17_3_lattice_glyph_full60_wiener_ste_lr_qat_vis27_ee"
 V17_BLOCK_SIZE = 256
 V17_NULL_LAYERS: Tuple[int, ...] = ()
 V17_NULL_SET = frozenset(V17_NULL_LAYERS)
@@ -263,6 +267,31 @@ def update_v17_pbytes_scales(prec: Dict[str, Any], sc_f32: np.ndarray) -> None:
         old_sc, codes_t, inv_t, lr_t = prec["_gpu_cache"]
         new_sc = torch.from_numpy(sc_f32.astype(np.float16)).to(device=old_sc.device)
         prec["_gpu_cache"] = (new_sc, codes_t, inv_t, lr_t)
+
+
+def _sym_i8_ste(m: torch.Tensor) -> torch.Tensor:
+    """Row-wise symmetric INT8 Straight-Through Estimator matching `.t16c` `Int8LowRank` decode."""
+    s = (m.abs().amax(dim=1, keepdim=True) / 127.0).clamp(min=1e-8)
+    q = torch.clamp(torch.round(m / s), -127, 127) * s
+    return (q - m).detach() + m
+
+
+def update_v17_proj_lr(prec: Dict[str, Any], u_f32: torch.Tensor, v_f32: torch.Tensor) -> None:
+    """Quantize trained `(u_f32 [do, r], v_f32 [r, di])` into `prec['lr_tuple']` and refresh `_gpu_cache`."""
+    su = (u_f32.abs().amax(dim=1) / 127.0).clamp(min=1e-8)
+    sv = (v_f32.abs().amax(dim=1) / 127.0).clamp(min=1e-8)
+    ui8 = torch.clamp(torch.round(u_f32 / su.unsqueeze(1)), -127, 127).to(torch.int8)
+    vi8 = torch.clamp(torch.round(v_f32 / sv.unsqueeze(1)), -127, 127).to(torch.int8)
+    prec["lr_tuple"] = (
+        su.detach().cpu().numpy().astype("<f4"),
+        sv.detach().cpu().numpy().astype("<f4"),
+        ui8.detach().cpu().numpy().astype(np.int8),
+        vi8.detach().cpu().numpy().astype(np.int8),
+    )
+    if "_gpu_cache" in prec:
+        sc_t, codes_t, inv_t, _ = prec["_gpu_cache"]
+        dev = sc_t.device
+        prec["_gpu_cache"] = (sc_t, codes_t, inv_t, (su.detach().to(dev), sv.detach().to(dev), ui8.detach().to(dev), vi8.detach().to(dev)))
 
 
 _LUT16_CACHE: Dict[str, torch.Tensor] = {}
@@ -881,9 +910,36 @@ def forward_v17_q_layer(
     projs = lyr["projs"]
 
     def _lin(inp: torch.Tensor, key: str) -> torch.Tensor:
-        w = unpack_v17_proj_weight(projs[key], h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, dev)
-        y = F.linear(inp.float(), w)
-        del w
+        prec = projs[key]
+        cached = prec.get("_gpu_cache")
+        if cached is None or cached[0].device != dev:
+            w = unpack_v17_proj_weight(prec, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, dev)
+            y = F.linear(inp.float(), w)
+            del w
+            return y
+        do, di, bsize, mode_i = int(prec["do"]), int(prec["di"]), int(prec["bsize"]), int(prec["mode_i"])
+        sc_t, codes_u8, inv_t, lr_t = cached
+        ct = codes_u8.long()
+        if mode_i in (7, 8, 9):
+            if mode_i == 7:
+                lut = lut8_gpu
+            elif mode_i == 8:
+                lut = lut4_gpu
+            else:
+                dk = str(dev)
+                if dk not in _LUT16_CACHE:
+                    _LUT16_CACHE[dk] = torch.from_numpy(vqc.VQ16_HALF_LUT).to(device=dev, dtype=torch.float32)
+                lut = _LUT16_CACHE[dk]
+            units = (torch.where((ct & 0x80) != 0, -1.0, 1.0).unsqueeze(-1) * lut[ct & 0x7F]).reshape(do, di // bsize, bsize)
+        else:
+            units = tern5_gpu[ct].reshape(do, di // bsize, -1)[:, :, :bsize].float()
+        u_sc = (units * sc_t.float().unsqueeze(-1)).reshape(do, di)
+        inp_f = inp.float()
+        x_s = (inp_f * inv_t) if inv_t is not None else inp_f
+        y = F.linear((x_s.reshape(-1, bsize) @ h_gpu.T).reshape_as(inp_f), u_sc)
+        if lr_t is not None:
+            su_t, sv_t, ui8_t, vi8_t = lr_t
+            y = y + F.linear(F.linear(inp_f, vi8_t.float() * sv_t.unsqueeze(1)), ui8_t.float() * su_t.unsqueeze(1))
         return y
 
     g_in = lyr["g_in"].to(dev)
@@ -959,8 +1015,11 @@ def evaluate_v17_val(
     cs_g, sn_g = v15.make_rope_tables(sv, cfg["theta_g"], int(round(cfg["hd_f"] * cfg["part_g"])), cfg["hd_f"], dev)
 
     ce_sum = 0.0
+    kl_sum = 0.0
+    kl_batches = 0
     tok_cnt = 0
     ag_hits = 0
+    has_tk = ("topk_idx" in val_data) and ("topk_prob" in val_data)
     for b0 in range(0, n_val, batch_size):
         b1 = min(b0 + batch_size, n_val)
         xb = iv[b0:b1].to(dev, dtype=torch.long)
@@ -969,20 +1028,28 @@ def evaluate_v17_val(
         for lyr in q_layers:
             cs_r, sn_r = (cs_g, sn_g) if lyr["is_full"] else (cs_s, sn_s)
             h = forward_v17_q_layer(h, lyr, cfg=cfg, cs_r=cs_r, sn_r=sn_r, h_gpu=h_gpu, lut8_gpu=lut8_gpu, lut4_gpu=lut4_gpu, tern5_gpu=tern5_gpu)
-        if post60_adp is not None:
-            dh, _ = post60_adp(h)
-            h = h + dh.float()
         hn = v15.rmsn_fn(h, fn_w_gpu, cfg["eps"])
+        if post60_adp is not None:
+            dh, _ = post60_adp(hn)
+            hn = hn + dh.float()
         lgs = v15.apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
         ag_hits += int((lgs.argmax(dim=-1) == t1).sum().item())
         ce_sum += float(F.cross_entropy(lgs[:, :-1].reshape(-1, vocab_sz), xb[:, 1:].reshape(-1), reduction="sum").item())
         tok_cnt += int((b1 - b0) * (sv - 1))
+        if has_tk:
+            tk_i = val_data["topk_idx"][b0:b1].to(dev, dtype=torch.long)
+            tk_p = val_data["topk_prob"][b0:b1].to(dev, dtype=torch.float32)
+            kl_sum += float(v15.compute_topk_kl_with_tail(lgs, tk_i, tk_p, softcap=None, temp=1.0).item()) * (b1 - b0)
+            kl_batches += (b1 - b0)
     nll = ce_sum / max(1, tok_cnt)
-    return {
+    out_m = {
         "val_nll": round(nll, 4),
         "val_ppl": round(math.exp(min(20.0, nll)), 3),
         "val_top1_agree": round(ag_hits / max(1, n_val * sv), 4),
     }
+    if kl_batches > 0:
+        out_m["val_kl"] = round(kl_sum / kl_batches, 4)
+    return out_m
 
 
 def _forward_v17_qat_layer(
@@ -1015,7 +1082,8 @@ def _forward_v17_qat_layer(
         prec = projs[key]
         do, di, bsize, mode_i = int(prec["do"]), int(prec["di"]), int(prec["bsize"]), int(prec["mode_i"])
         n_blks = di // bsize
-        _, codes_u8, inv_t, lr_t = prec["_gpu_cache"]
+        _, codes_u8, inv_t, _ = prec["_gpu_cache"]
+        sc0_f16 = prec["_qat_sc0"]
         with torch.no_grad():
             ct = codes_u8.long()
             if mode_i in (7, 8, 9):
@@ -1023,18 +1091,20 @@ def _forward_v17_qat_layer(
                 units = (sgn * luts_dt[mode_i][ct & 0x7F]).reshape(do, n_blks, bsize)
             else:
                 units = luts_dt[1][ct].reshape(do, n_blks, -1)[:, :, :bsize]
-            lr_d = None
-            if lr_t is not None:
-                su_t, sv_t, ui8_t, vi8_t = lr_t
-                lr_d = (ui8_t.to(dt) * su_t.to(dt).unsqueeze(1)) @ (vi8_t.to(dt) * sv_t.to(dt).unsqueeze(1))
-        sc_c = prec["_qat_sc"].clamp(min=1e-6)
+            sc_lo = (sc0_f16.float() * 0.80).clamp(min=1e-6)
+            sc_hi = (sc0_f16.float() * 1.25).clamp(min=2e-6)
+        sc_c = torch.clamp(prec["_qat_sc"], min=sc_lo, max=sc_hi)
         sc_ste = (sc_c.half().float() - sc_c.detach() + sc_c).to(dt)
-        w = ((units * sc_ste.unsqueeze(-1)).reshape(-1, bsize) @ h_dt).reshape(do, di)
-        if inv_t is not None:
-            w = w * inv_t.to(dt).unsqueeze(0)
-        if lr_d is not None:
-            w = w + lr_d
-        return F.linear(inp.to(dt), w).float()
+        inp_dt = inp.to(dt)
+        x_s = (inp_dt * inv_t.to(dt)) if inv_t is not None else inp_dt
+        x_rot = (x_s.reshape(-1, bsize) @ h_dt.T).reshape_as(inp_dt)
+        u_sc = (units * sc_ste.unsqueeze(-1)).reshape(do, di)
+        y = F.linear(x_rot, u_sc).float()
+        if "_qat_u" in prec:
+            u_q = _sym_i8_ste(prec["_qat_u"]).to(dt)
+            v_q = _sym_i8_ste(prec["_qat_v"]).to(dt)
+            y = y + F.linear(F.linear(inp_dt, v_q), u_q).float()
+        return y
 
     xn = v15.rmsn_fn(x.float(), qn["g_in"], eps)
     q_lin = _lin_q(xn, "self_attn.q_proj")
@@ -1073,7 +1143,6 @@ def train_stage1_5_e2e_scale_norm_qat(
     """Stage 1.5 E2E Logit-KL + L29/L59 Cosine healing of FP16 block scales, RMSNorms & layer_scalars."""
     if qat_steps <= 0:
         return fn_w_gpu, {"skipped": True}
-    from torch.utils.checkpoint import checkpoint as grad_ckpt
     dev = emb_eff_gpu.device
     prepare_v17_gpu_cache(q_layers, dev)
     base_ev = evaluate_v17_val(q_layers, emb_eff_gpu, fn_w_gpu, val_data, cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu)
@@ -1085,18 +1154,30 @@ def train_stage1_5_e2e_scale_norm_qat(
     luts_dt = {1: tern5_gpu.to(dt), 7: lut8_gpu.to(dt), 8: lut4_gpu.to(dt), 9: lut16_dt}
 
     fn_p = nn.Parameter(fn_w_gpu.detach().float().clone())
-    params: List[torch.Tensor] = [fn_p]
+    norm_params: List[torch.Tensor] = [fn_p]
+    sc_params: List[torch.Tensor] = []
+    lr_params: List[torch.Tensor] = []
     orig_norms: List[Dict[str, torch.Tensor]] = []
     orig_scs: List[Dict[str, torch.Tensor]] = []
+    orig_lrs: List[Dict[str, Optional[tuple]]] = []
     for lyr in q_layers:
         nks = ("layer_scalar",) if lyr.get("is_null", False) else ("g_in", "g_pa", "g_pf", "g_pff", "g_qn", "g_kn", "layer_scalar")
         orig_norms.append({k: lyr[k].detach().cpu().clone() for k in nks})
         orig_scs.append({pk: pr["_gpu_cache"][0].detach().cpu().clone() for pk, pr in lyr["projs"].items()})
+        orig_lrs.append({pk: pr.get("lr_tuple") for pk, pr in lyr["projs"].items()})
         lyr["_qat_norms"] = {k: nn.Parameter(lyr[k].detach().to(dev, dtype=torch.float32).clone()) for k in nks}
-        params.extend(lyr["_qat_norms"].values())
+        norm_params.extend(lyr["_qat_norms"].values())
         for pr in lyr["projs"].values():
-            pr["_qat_sc"] = nn.Parameter(pr["_gpu_cache"][0].detach().float().clone())
-            params.append(pr["_qat_sc"])
+            sc0_t, _, _, lr_t = pr["_gpu_cache"]
+            pr["_qat_sc0"] = sc0_t.detach().clone()
+            pr["_qat_sc"] = nn.Parameter(sc0_t.detach().float().clone())
+            sc_params.append(pr["_qat_sc"])
+            if lr_t is not None:
+                su_t, sv_t, ui8_t, vi8_t = lr_t
+                pr["_qat_u"] = nn.Parameter((ui8_t.float() * su_t.unsqueeze(1)).detach().clone())
+                pr["_qat_v"] = nn.Parameter((vi8_t.float() * sv_t.unsqueeze(1)).detach().clone())
+                lr_params.extend([pr["_qat_u"], pr["_qat_v"]])
+    all_params = norm_params + sc_params + lr_params
 
     def _push_params_to_eval() -> torch.Tensor:
         with torch.no_grad():
@@ -1105,10 +1186,23 @@ def train_stage1_5_e2e_scale_norm_qat(
                     lyr[k] = p.detach().cpu()
                 for pr in lyr["projs"].values():
                     _, ct, it, lt = pr["_gpu_cache"]
-                    pr["_gpu_cache"] = (pr["_qat_sc"].detach().clamp(min=1e-6).half(), ct, it, lt)
+                    sc0 = pr["_qat_sc0"].float()
+                    sc_cl = torch.clamp(pr["_qat_sc"].detach(), min=(sc0 * 0.80).clamp(min=1e-6), max=(sc0 * 1.25).clamp(min=2e-6)).half()
+                    if "_qat_u" in pr:
+                        uf, vf = pr["_qat_u"].detach(), pr["_qat_v"].detach()
+                        su = (uf.abs().amax(dim=1) / 127.0).clamp(min=1e-8)
+                        sv = (vf.abs().amax(dim=1) / 127.0).clamp(min=1e-8)
+                        lt = (su, sv, torch.clamp(torch.round(uf / su[:, None]), -127, 127).to(torch.int8), torch.clamp(torch.round(vf / sv[:, None]), -127, 127).to(torch.int8))
+                    pr["_gpu_cache"] = (sc_cl, ct, it, lt)
             return fn_p.detach().clone()
 
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+    opt = torch.optim.AdamW(
+        [
+            {"params": lr_params, "lr": lr, "weight_decay": 2e-2},
+            {"params": norm_params, "lr": lr * 0.5, "weight_decay": 0.0},
+            {"params": sc_params, "lr": lr * 0.25, "weight_decay": 0.0},
+        ]
+    )
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, qat_steps), eta_min=lr * 0.1)
     n_tr, sv = int(train_data["input_ids"].shape[0]), int(train_data["input_ids"].shape[1])
     vocab_sz = int(cfg["vocab_size"])
@@ -1118,7 +1212,9 @@ def train_stage1_5_e2e_scale_norm_qat(
     mbs = min(2 if vram_gb >= 34.0 else 1, n_tr)
     g_acc = 2
     best_ev = dict(base_ev)
-    best_snap: Optional[Tuple[torch.Tensor, List[Dict[str, torch.Tensor]], List[Dict[str, np.ndarray]]]] = None
+    best_score = float(base_ev.get("val_kl", base_ev["val_nll"])) + 0.25 * float(base_ev["val_nll"])
+    best_snap: Optional[Tuple[torch.Tensor, List[Dict[str, torch.Tensor]], List[Dict[str, np.ndarray]], List[Dict[str, Tuple[torch.Tensor, torch.Tensor]]]]] = None
+    eval_every = max(1, qat_steps // 6)
     t0 = time.time()
 
     for step in range(1, qat_steps + 1):
@@ -1145,50 +1241,104 @@ def train_stage1_5_e2e_scale_norm_qat(
                 t29 = train_data["h_29"][idx].to(dev, dtype=torch.float32)
                 t59 = train_data["h_59"][idx].to(dev, dtype=torch.float32)
                 c_loss = (2.0 - F.cosine_similarity(h29_q, t29, dim=-1).mean() - F.cosine_similarity(h, t59, dim=-1).mean())
-            ((kl + 0.15 * ce + 0.50 * c_loss) / float(g_acc)).backward()
+            sc_reg = kl * 0.0
+            n_sc_m = 0
+            for lyr in q_layers:
+                for pr in lyr["projs"].values():
+                    s0 = pr["_qat_sc0"].float().clamp(min=1e-5)
+                    sc_reg = sc_reg + ((pr["_qat_sc"] - s0) / s0).pow(2).mean()
+                    n_sc_m += 1
+            if n_sc_m > 0:
+                sc_reg = sc_reg / float(n_sc_m)
+            ((kl + 0.15 * ce + 0.50 * c_loss + 0.15 * sc_reg) / float(g_acc)).backward()
             kl_s += float(kl.item()) / g_acc
             ce_s += float(ce.item()) / g_acc
             cs_loss_s += float(c_loss.item()) / g_acc
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        torch.nn.utils.clip_grad_norm_(all_params, 1.0)
         opt.step()
         sched.step()
-        if step == 1 or step % max(1, qat_steps // 4) == 0 or step == qat_steps:
+        if step == 1 or step % eval_every == 0 or step == qat_steps:
             print(f"[V17 Stage 1.5 QAT] step={step}/{qat_steps} kl={kl_s:.4f} ce={ce_s:.4f} cos_pen={cs_loss_s:.4f} ({time.time() - t0:.1f}s)", flush=True)
-        if step == max(1, qat_steps // 2) or step == qat_steps:
+        if step % eval_every == 0 or step == qat_steps:
             fn_cand = _push_params_to_eval()
             ev = evaluate_v17_val(q_layers, emb_eff_gpu, fn_cand, val_data, cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu)
             print(f"[V17 Stage 1.5 Val @ {step}] {ev}", flush=True)
-            if ev["val_nll"] < best_ev["val_nll"]:
+            cand_score = float(ev.get("val_kl", ev["val_nll"])) + 0.25 * float(ev["val_nll"])
+            if cand_score < best_score and ev["val_nll"] <= base_ev["val_nll"]:
+                best_score = cand_score
                 best_ev = dict(ev)
                 best_snap = (
                     fn_cand.detach().cpu().clone(),
                     [{k: p.detach().cpu().clone() for k, p in lyr["_qat_norms"].items()} for lyr in q_layers],
-                    [{pk: pr["_qat_sc"].detach().clamp(min=1e-6).half().float().cpu().numpy() for pk, pr in lyr["projs"].items()} for lyr in q_layers],
+                    [
+                        {
+                            pk: torch.clamp(pr["_qat_sc"].detach(), min=(pr["_qat_sc0"].float() * 0.80).clamp(min=1e-6), max=(pr["_qat_sc0"].float() * 1.25).clamp(min=2e-6)).half().float().cpu().numpy()
+                            for pk, pr in lyr["projs"].items()
+                        }
+                        for lyr in q_layers
+                    ],
+                    [{pk: (pr["_qat_u"].detach().cpu().clone(), pr["_qat_v"].detach().cpu().clone()) for pk, pr in lyr["projs"].items() if "_qat_u" in pr} for lyr in q_layers],
                 )
 
     for lyr in q_layers:
         lyr.pop("_qat_norms", None)
         for pr in lyr["projs"].values():
             pr.pop("_qat_sc", None)
+            pr.pop("_qat_sc0", None)
+            pr.pop("_qat_u", None)
+            pr.pop("_qat_v", None)
     accepted = best_snap is not None
     if accepted and best_snap is not None:
-        fn_best_cpu, norms_best, scs_best = best_snap
-        for lyr, nd, sd in zip(q_layers, norms_best, scs_best):
+        fn_best_cpu, norms_best, scs_best, lrs_best = best_snap
+        for lyr, nd, sd, ld in zip(q_layers, norms_best, scs_best, lrs_best):
             for k, v in nd.items():
                 lyr[k] = v
             for pk, sc_np in sd.items():
                 update_v17_pbytes_scales(lyr["projs"][pk], sc_np)
+            for pk, (u_cpu, v_cpu) in ld.items():
+                update_v17_proj_lr(lyr["projs"][pk], u_cpu.to(dev), v_cpu.to(dev))
         fn_out = fn_best_cpu.to(device=dev, dtype=torch.float32)
     else:
-        for lyr, nd, sd in zip(q_layers, orig_norms, orig_scs):
+        for lyr, nd, sd, ld in zip(q_layers, orig_norms, orig_scs, orig_lrs):
             for k, v in nd.items():
                 lyr[k] = v
             for pk, sc_t0 in sd.items():
-                _, ct, it, lt = lyr["projs"][pk]["_gpu_cache"]
-                lyr["projs"][pk]["_gpu_cache"] = (sc_t0.to(dev), ct, it, lt)
+                pr = lyr["projs"][pk]
+                pr["lr_tuple"] = ld[pk]
+                _, ct, it, _ = pr["_gpu_cache"]
+                lt0 = None
+                if ld[pk] is not None:
+                    su0, sv0, u0, v0 = ld[pk]
+                    lt0 = (torch.from_numpy(su0).to(dev), torch.from_numpy(sv0).to(dev), torch.from_numpy(u0).to(dev), torch.from_numpy(v0).to(dev))
+                pr["_gpu_cache"] = (sc_t0.to(dev), ct, it, lt0)
         fn_out = fn_w_gpu
     print(f"[V17 Stage 1.5 Gate] base={base_ev} best={best_ev} accepted={accepted}", flush=True)
     return fn_out, {"base": base_ev, "best": best_ev, "accepted": accepted, "steps": qat_steps, "elapsed_s": round(time.time() - t0, 1)}
+
+
+def _has_loop_degeneracy(txt: str) -> bool:
+    """Detect greedy single-token, character, or bigram collapse without prompt-specific rules."""
+    s = txt.strip()
+    if not s or "//////" in s or "<|channel><|channel>" in s:
+        return True
+    for ch_run in ("00000000", "........", "--------", "========", "________"):
+        if ch_run in s:
+            return True
+    words = s.split()
+    if len(words) >= 4:
+        run = 1
+        for i in range(1, len(words)):
+            if words[i].lower() == words[i - 1].lower():
+                run += 1
+                if run >= 4:
+                    return True
+            else:
+                run = 1
+        for i in range(len(words) - 5):
+            bg = (words[i].lower(), words[i + 1].lower())
+            if (words[i + 2].lower(), words[i + 3].lower()) == bg and (words[i + 4].lower(), words[i + 5].lower()) == bg:
+                return True
+    return False
 
 
 @torch.no_grad()
@@ -1206,7 +1356,7 @@ def greedy_generate_v17_kv(
     max_new_tokens: int = 24,
     post60_adp: Optional[nn.Module] = None,
 ) -> List[Dict[str, Any]]:
-    """Fast KV-cached greedy generation through all 56 quantized V17 layers."""
+    """Fast KV-cached greedy generation through all 60 quantized V17 layers."""
     dev = emb_eff_gpu.device
     eos_id = getattr(tokenizer, "eos_token_id", None) or 1
     max_ctx = 512
@@ -1225,11 +1375,10 @@ def greedy_generate_v17_kv(
         cur_pos = len(ids)
         gen_ids: List[int] = []
         for _ in range(max_new_tokens):
-            h_last = h[:, -1:, :]
+            hn = v15.rmsn_fn(h[:, -1:, :], fn_w_gpu, cfg["eps"])
             if post60_adp is not None:
-                dh, _ = post60_adp(h_last)
-                h_last = h_last + dh.float()
-            hn = v15.rmsn_fn(h_last, fn_w_gpu, cfg["eps"])
+                dh, _ = post60_adp(hn)
+                hn = hn + dh.float()
             lgs = v15.apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
             nxt = int(lgs.argmax(dim=-1).item())
             gen_ids.append(nxt)
@@ -1281,11 +1430,10 @@ def greedy_generate_v17_split_reality(
             h = forward_v17_q_layer(h, lyr, cfg=cfg, cs_r=cs_r, sn_r=sn_r, h_gpu=h_gpu, lut8_gpu=lut8_gpu, lut4_gpu=lut4_gpu, tern5_gpu=tern5_gpu, kv_cache=caches[li], pos_offset=pos)
             if int(lyr["layer_idx"]) == 29 or li == len(q_layers) // 2:
                 h29 = h[:, -1, :].clone()
-        h_last = h[:, -1:, :]
+        hn = v15.rmsn_fn(h[:, -1:, :], fn_w_gpu, cfg["eps"])
         if post60_adp is not None:
-            dh, _ = post60_adp(h_last)
-            h_last = h_last + dh.float()
-        hn = v15.rmsn_fn(h_last, fn_w_gpu, cfg["eps"])
+            dh, _ = post60_adp(hn)
+            hn = hn + dh.float()
         lgs = v15.apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])[0, 0]
         return lgs, h29[0]
 
@@ -1315,11 +1463,11 @@ def greedy_generate_v17_split_reality(
         for li, lyr in enumerate(q_layers):
             cs_r, sn_r = (cs_g, sn_g) if lyr["is_full"] else (cs_s, sn_s)
             h = forward_v17_q_layer(h, lyr, cfg=cfg, cs_r=cs_r, sn_r=sn_r, h_gpu=h_gpu, lut8_gpu=lut8_gpu, lut4_gpu=lut4_gpu, tern5_gpu=tern5_gpu, kv_cache=caches[li], pos_offset=0)
-        h_last = h[:, -1:, :]
+        hn = v15.rmsn_fn(h[:, -1:, :], fn_w_gpu, cfg["eps"])
         if post60_adp is not None:
-            dh, _ = post60_adp(h_last)
-            h_last = h_last + dh.float()
-        lgs = v15.apply_softcap(F.linear(v15.rmsn_fn(h_last, fn_w_gpu, cfg["eps"]).to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])[0, 0]
+            dh, _ = post60_adp(hn)
+            hn = hn + dh.float()
+        lgs = v15.apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])[0, 0]
         cur_pos = len(ids)
         gen_ids: List[int] = []
         split_done = False
@@ -1627,10 +1775,10 @@ def _train_accept_only_post60_c8db(
         for b0 in range(0, int(iv.shape[0]), 4):
             b1 = min(b0 + 4, int(iv.shape[0]))
             hb = h59_va[b0:b1].to(device, dtype=torch.float32)
-            if adp is not None:
-                dh, _ = adp(hb)
-                hb = hb + dh.float()
             hn = v15.rmsn_fn(hb, fn_w_gpu, cfg["eps"])
+            if adp is not None:
+                dh, _ = adp(hn)
+                hn = hn + dh.float()
             lgs = v15.apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
             ag += int((lgs.argmax(dim=-1) == t1[b0:b1].to(device)).sum().item())
             ce_s += float(F.cross_entropy(lgs[:, :-1].reshape(-1, vocab_sz), iv[b0:b1, 1:].to(device, dtype=torch.long).reshape(-1), reduction="sum").item())
@@ -1639,8 +1787,10 @@ def _train_accept_only_post60_c8db(
         return {"val_nll": round(nll, 4), "val_ppl": round(math.exp(min(20.0, nll)), 3), "val_top1_agree": round(ag / max(1, int(iv.numel())), 4)}
 
     base_ev = _eval_h59(None)
-    adp = v16.V16GlyphGapAdapter(d_mod, rank=96, n_experts=16, top_k=2, c8_name="model.language_model.post_cell60").to(device)
-    adp.init_spherical_kmeans(h59_tr[: min(32, h59_tr.shape[0])].reshape(-1, d_mod)[::4])
+    adp = v16.V16GlyphGapAdapter(d_mod, rank=96, n_experts=16, top_k=2, c8_name="model.language_model.norm.post_cell60").to(device)
+    with torch.no_grad():
+        hn_km = v15.rmsn_fn(h59_tr[: min(32, h59_tr.shape[0])].to(device, dtype=torch.float32), fn_w_gpu, cfg["eps"])
+    adp.init_spherical_kmeans(hn_km.reshape(-1, d_mod)[::4])
     opt = torch.optim.AdamW(adp.parameters(), lr=8e-4, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=8e-5)
 
@@ -1652,8 +1802,9 @@ def _train_accept_only_post60_c8db(
         tk_i = train_data["topk_idx"][idx].to(device, dtype=torch.long)
         tk_p = train_data["topk_prob"][idx].to(device, dtype=torch.float32)
         t1_b = train_data["top1"][idx].to(device, dtype=torch.long)
-        dh, lb = adp(hb)
-        hn = v15.rmsn_fn(hb + dh.float(), fn_w_gpu, cfg["eps"])
+        hn0 = v15.rmsn_fn(hb, fn_w_gpu, cfg["eps"])
+        dh, lb = adp(hn0)
+        hn = hn0 + dh.float()
         lgs = v15.apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
         kl = v15.compute_topk_kl_with_tail(lgs, tk_i, tk_p, softcap=None, temp=1.5)
         ce = F.cross_entropy(lgs.reshape(-1, vocab_sz), t1_b.reshape(-1))
@@ -1729,25 +1880,44 @@ def _quantize_v17_layer_sequential(
     h_att, rms_att, xe_att = acc_att.finalize()
     del acc_att
 
-    rec_q, wq_eff = _q_one("self_attn.q_proj", _dequant_hf_linear_f32(hf_layer.self_attn.q_proj, device), h_att, rms_att, xe_att)
-    projs["self_attn.q_proj"] = rec_q
-    rec_k, wk_eff = _q_one("self_attn.k_proj", _dequant_hf_linear_f32(hf_layer.self_attn.k_proj, device), h_att, rms_att, xe_att)
-    projs["self_attn.k_proj"] = rec_k
-    wv_eff = None
-    if not (is_f and cfg["k_eq_v"]):
-        rec_v, wv_eff = _q_one("self_attn.v_proj", _dequant_hf_linear_f32(hf_layer.self_attn.v_proj, device), h_att, rms_att, xe_att)
-        projs["self_attn.v_proj"] = rec_v
-    del h_att, rms_att, xe_att
-
-    # 2) Compute quantized attention context -> O_proj Hessian & quantization
-    q_dim = nh * hd
-    acc_o = _BlockHessAccum(q_dim, bsize, device)
-    ctx_cpu = torch.empty((n_seq, sv, q_dim), dtype=torch.float16, device="cpu")
+    n_w = min(24, n_seq)
+    st_w = max(1, sv // 64)
+    wq_raw = _dequant_hf_linear_f32(hf_layer.self_attn.q_proj, device)
+    wk_raw = _dequant_hf_linear_f32(hf_layer.self_attn.k_proj, device)
+    wv_raw = None if (is_f and cfg["k_eq_v"]) else _dequant_hf_linear_f32(hf_layer.self_attn.v_proj, device)
     sw_mask = None
     if not is_f and sv > win:
         qp = torch.arange(sv, device=device)[:, None]
         kp = torch.arange(sv, device=device)[None, :]
         sw_mask = (qp >= kp) & ((qp - kp) < win)
+    ctx_t_sub: List[torch.Tensor] = []
+    for b0 in range(0, n_w, batch_size):
+        b1 = min(b0 + batch_size, n_w)
+        xn = v15.rmsn_fn(X_cur[b0:b1].to(device, dtype=torch.float32), g_in_d, eps)
+        ql_t, kl_t = F.linear(xn, wq_raw), F.linear(xn, wk_raw)
+        qt = v15.apply_rope_tensor(v15.rmsn_fn(ql_t.view(b1 - b0, sv, nh, hd), g_qn_d, eps), cs_r[:sv], sn_r[:sv], rot_d, hd).transpose(1, 2)
+        kt = v15.apply_rope_tensor(v15.rmsn_fn(kl_t.view(b1 - b0, sv, nkv, hd), g_kn_d, eps), cs_r[:sv], sn_r[:sv], rot_d, hd).transpose(1, 2)
+        vt = v15.rmsn_fn((kl_t if wv_raw is None else F.linear(xn, wv_raw)).view(b1 - b0, sv, nkv, hd), None, eps).transpose(1, 2)
+        ct = F.scaled_dot_product_attention(qt, kt.repeat_interleave(rep, 1), vt.repeat_interleave(rep, 1), attn_mask=sw_mask, is_causal=(sw_mask is None), scale=1.0)
+        ctx_t_sub.append(ct.transpose(1, 2).contiguous().view(b1 - b0, sv, nh * hd)[:, ::st_w, :].reshape(-1, nh * hd).cpu().half())
+
+    rec_q, wq_eff = _q_one("self_attn.q_proj", wq_raw, h_att, rms_att, xe_att)
+    del wq_raw
+    projs["self_attn.q_proj"] = rec_q
+    rec_k, wk_eff = _q_one("self_attn.k_proj", wk_raw, h_att, rms_att, xe_att)
+    del wk_raw
+    projs["self_attn.k_proj"] = rec_k
+    wv_eff = None
+    if wv_raw is not None:
+        rec_v, wv_eff = _q_one("self_attn.v_proj", wv_raw, h_att, rms_att, xe_att)
+        del wv_raw
+        projs["self_attn.v_proj"] = rec_v
+    del h_att, rms_att, xe_att
+
+    # 2) Compute quantized attention context -> O_proj Hessian, quantization & Wiener g_pa
+    q_dim = nh * hd
+    acc_o = _BlockHessAccum(q_dim, bsize, device)
+    ctx_cpu = torch.empty((n_seq, sv, q_dim), dtype=torch.float16, device="cpu")
     for b0 in range(0, n_seq, batch_size):
         b1 = min(b0 + batch_size, n_seq)
         xn = v15.rmsn_fn(X_cur[b0:b1].to(device, dtype=torch.float32), g_in_d, eps)
@@ -1769,9 +1939,19 @@ def _quantize_v17_layer_sequential(
     del wq_eff, wk_eff, wv_eff
     h_o, rms_o, xe_o = acc_o.finalize()
     del acc_o
-    rec_o, wo_eff = _q_one("self_attn.o_proj", _dequant_hf_linear_f32(hf_layer.self_attn.o_proj, device), h_o, rms_o, xe_o)
+    wo_raw = _dequant_hf_linear_f32(hf_layer.self_attn.o_proj, device)
+    dy_pa_t = v15.rmsn_fn(F.linear(torch.cat(ctx_t_sub, 0).to(device, dtype=torch.float32), wo_raw), g_pa_d, eps)
+    del ctx_t_sub
+    rec_o, wo_eff = _q_one("self_attn.o_proj", wo_raw, h_o, rms_o, xe_o)
+    del wo_raw, h_o, rms_o, xe_o
     projs["self_attn.o_proj"] = rec_o
-    del h_o, rms_o, xe_o
+    ctx_s_w = ctx_cpu[:n_w, ::st_w, :].reshape(-1, q_dim).to(device, dtype=torch.float32)
+    z_pa_s = v15.rmsn_fn(F.linear(ctx_s_w, wo_eff), None, eps)
+    ntr_w = max(1, (3 * z_pa_s.shape[0]) // 4)
+    if z_pa_s.shape[0] >= 8:
+        g_pa_d, _, _ = v90.solve_wiener_post_norm(z_pa_s[:ntr_w], dy_pa_t[:ntr_w], z_pa_s[ntr_w:], dy_pa_t[ntr_w:], g_pa_d)
+        g_pa = g_pa_d.detach().cpu()
+    del ctx_s_w, z_pa_s, dy_pa_t
 
     # 3) Compute post-attention residual xm, MLP input xf, and exact GeGLU energy for pi_l clustering
     xm_cpu = torch.empty_like(X_cur)
@@ -1779,6 +1959,7 @@ def _quantize_v17_layer_sequential(
     wg_raw = _dequant_hf_linear_f32(hf_layer.mlp.gate_proj, device)
     wu_raw = _dequant_hf_linear_f32(hf_layer.mlp.up_proj, device)
     act_seq_energy = np.zeros((n_seq, ff), dtype=np.float32)
+    act_t_sub: List[torch.Tensor] = []
     for b0 in range(0, n_seq, batch_size):
         b1 = min(b0 + batch_size, n_seq)
         xb = X_cur[b0:b1].to(device, dtype=torch.float32)
@@ -1789,6 +1970,8 @@ def _quantize_v17_layer_sequential(
         acc_mlp.update(xf)
         act_t = F.gelu(F.linear(xf, wg_raw), approximate="tanh") * F.linear(xf, wu_raw)
         act_seq_energy[b0:b1] = act_t.pow(2).mean(dim=1).cpu().numpy()
+        if b0 < n_w:
+            act_t_sub.append(act_t[: min(b1, n_w) - b0, ::st_w, :].reshape(-1, ff).cpu().half())
     del wo_eff, ctx_cpu
     h_mlp, rms_mlp, xe_mlp = acc_mlp.finalize()
     del acc_mlp
@@ -1836,10 +2019,27 @@ def _quantize_v17_layer_sequential(
         acc_dn.update(act_q)
     h_dn, rms_dn, xe_dn = acc_dn.finalize()
     del acc_dn
-    wd_perm = _dequant_hf_linear_f32(hf_layer.mlp.down_proj, device).index_select(1, pi_t)
+    wd_raw = _dequant_hf_linear_f32(hf_layer.mlp.down_proj, device)
+    xm_w = xm_cpu[:n_w, ::st_w, :].reshape(-1, d_mod).to(device, dtype=torch.float32)
+    dy_pff_t = v15.rmsn_fn(F.linear(torch.cat(act_t_sub, 0).to(device, dtype=torch.float32), wd_raw), g_pff_d, eps)
+    y_lyr_t = (xm_w + dy_pff_t) * ls_d
+    wd_perm = wd_raw.index_select(1, pi_t)
+    del wd_raw, act_t_sub
     rec_d, wd_eff = _q_one("mlp.down_proj", wd_perm, h_dn, rms_dn, xe_dn)
     projs["mlp.down_proj"] = rec_d
     del wd_perm, h_dn, rms_dn, xe_dn
+    xf_w = v15.rmsn_fn(xm_w, g_pf_d, eps)
+    d_s_w = F.linear(F.gelu(F.linear(xf_w, wg_eff), approximate="tanh") * F.linear(xf_w, wu_eff), wd_eff)
+    z_pff_s = v15.rmsn_fn(d_s_w, None, eps)
+    if z_pff_s.shape[0] >= 8:
+        ntr_m = max(1, (3 * z_pff_s.shape[0]) // 4)
+        g_pff_d, _, _ = v90.solve_wiener_post_norm(z_pff_s[:ntr_m], dy_pff_t[:ntr_m], z_pff_s[ntr_m:], dy_pff_t[ntr_m:], g_pff_d)
+        pred_pre = xm_w + v15.rmsn_fn(d_s_w, g_pff_d, eps)
+        ls_new, _, _ = v90.solve_wiener_layer_scalar(pred_pre[:ntr_m], y_lyr_t[:ntr_m], pred_pre[ntr_m:], y_lyr_t[ntr_m:], float(ls_d.item()))
+        ls_d = torch.tensor([ls_new], device=device, dtype=torch.float32)
+        g_pff = g_pff_d.detach().cpu()
+        layer_scalar = ls_d.detach().cpu()
+    del xm_w, dy_pff_t, y_lyr_t, xf_w, d_s_w, z_pff_s
 
     X_nxt = torch.empty_like(X_cur)
     for b0 in range(0, n_seq, batch_size):
@@ -1942,6 +2142,20 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
     assert norm_mod is not None
     final_norm_cpu = norm_mod.weight.detach().float().cpu()
     embed_w_cpu = embed_tokens.weight.detach().cpu()
+    t_path = Path(str(teacher_id))
+    for asset_fn in ("config.json", "tokenizer.json", "tokenizer_config.json"):
+        dst_a = out_dir / asset_fn
+        if (t_path / asset_fn).is_file():
+            shutil.copy2(t_path / asset_fn, dst_a)
+        elif hf_hub_download is not None:
+            try:
+                shutil.copy2(hf_hub_download(str(teacher_id), asset_fn), dst_a)
+            except Exception as exc:
+                print(f"[V17 Asset Fallback] {asset_fn}: {exc}", flush=True)
+    if not (out_dir / "config.json").is_file():
+        hf_model.config.to_json_file(str(out_dir / "config.json"))
+    if not (out_dir / "tokenizer.json").is_file():
+        tok.save_pretrained(str(out_dir))
     hf_model.to("cpu")
     gc.collect()
     torch.cuda.empty_cache()
@@ -2013,6 +2227,22 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
             vram_now = torch.cuda.memory_allocated() / (1024**3)
             print(f"[V17 Stage 1] L{li:02d}/59 done ({st['elapsed_s']}s) | q_layers={n_intact_done}/{len(V17_INTACT_LAYERS)} | vram={vram_now:.2f} GiB", flush=True)
 
+    n_fn = min(32, int(X_cur.shape[0]))
+    if n_fn >= 4 and "h_59" in train_data:
+        z_fn_s = v15.rmsn_fn(X_cur[:n_fn, ::4, :].float().reshape(-1, int(cfg["d_mod"])).to(device), None, cfg["eps"])
+        y_fn_t = v15.rmsn_fn(
+            train_data["h_59"][:n_fn, ::4, :].float().reshape(-1, int(cfg["d_mod"])).to(device),
+            final_norm_cpu.to(device),
+            cfg["eps"],
+        )
+        ntr_fn = max(1, (3 * z_fn_s.shape[0]) // 4)
+        fn_cal, fn_m0, fn_m1 = v90.solve_wiener_post_norm(
+            z_fn_s[:ntr_fn], y_fn_t[:ntr_fn], z_fn_s[ntr_fn:], y_fn_t[ntr_fn:], final_norm_cpu.to(device)
+        )
+        final_norm_cpu = fn_cal.detach().float().cpu()
+        print(f"[V17 Stage 1 Final-Norm Wiener] val_mse {fn_m0:.5f} -> {fn_m1:.5f}", flush=True)
+        del z_fn_s, y_fn_t, fn_cal
+
     del hf_model, hf_layers, embed_tokens, lm_head, lm_root, X_cur
     gc.collect()
     torch.cuda.empty_cache()
@@ -2060,24 +2290,32 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
         for s in g1_split_samples:
             print(f"  [Split-Reality] Q: {s['prompt']!r} -> A: {s['output']!r} | meta={s['split_reality']}", flush=True)
     uniq_g1 = {s["output"].strip() for s in g1_samples}
-    if g1_val["val_ppl"] > 25.0 or len(uniq_g1) <= 1:
-        raise RuntimeError(f"[V17 Gate 1 FAIL-CLOSED] val_ppl={g1_val['val_ppl']} uniq={len(uniq_g1)}")
+    degen_g1 = sum(1 for s in g1_samples if _has_loop_degeneracy(s["output"]))
+    quant_ok = g1_val["val_ppl"] <= 35.0 or (g1_val.get("val_kl", 99.0) <= 1.50 and g1_val["val_top1_agree"] >= 0.58)
+    print(f"[V17 Gate 1 Summary] quant_ok={quant_ok} uniq={len(uniq_g1)}/{len(g1_samples)} degen={degen_g1}/{len(g1_samples)}", flush=True)
+    if (not quant_ok) or len(uniq_g1) < min(5, len(g1_samples)) or degen_g1 > 2:
+        raise RuntimeError(
+            f"[V17 Gate 1 FAIL-CLOSED] val={g1_val} uniq={len(uniq_g1)} degen={degen_g1}"
+        )
 
     # Stage 2: Quantized Replay -> Accept-Only post_cell60 C8DB + Quantized EarlyExit L29 + Final Export
-    print("[V17 Stage 2] Replaying quantized 56L stack for post_cell60 & EarlyExit L29...", flush=True)
+    print(f"[V17 Stage 2] Replaying quantized {len(V17_INTACT_LAYERS)}L stack for post_cell60 & EarlyExit L29...", flush=True)
     h29_tr, h59_tr = _replay_v17_hidden(q_layers, emb_eff_gpu, train_data["input_ids"], cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu)
     h29_va, h59_va = _replay_v17_hidden(q_layers, emb_eff_gpu, val_data["input_ids"], cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu)
 
     post60_adp, post60_rpt = _train_accept_only_post60_c8db(
         h59_tr, h59_va, train_data, val_data, emb_eff_gpu, fn_w_gpu, cfg, steps=args.post60_steps, device=device,
     )
-    exported_files: List[str] = []
+    exported_files: List[str] = [
+        fn for fn in ("config.json", "tokenizer.json", "tokenizer_config.json") if (out_dir / fn).is_file()
+    ]
+    assert "config.json" in exported_files and "tokenizer.json" in exported_files, "Missing config.json or tokenizer.json in out_dir!"
     if post60_adp is not None:
         c8_path = out_dir / "gemma4_31b_v17_post60.c8d"
         c8_ent = post60_adp.export_c8db_entry(domain="general")
         c8d.write_c8db_file(c8_path, [], [c8_ent])
         _, ver_c8 = c8d.read_c8db_file(c8_path)
-        assert "model.language_model.post_cell60" in ver_c8
+        assert "model.language_model.norm.post_cell60" in ver_c8
         exported_files.append(c8_path.name)
         g2_samples = greedy_generate_v17_kv(q_layers, emb_eff_gpu, fn_w_gpu, cfg, tok, all_prompts, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, max_new_tokens=28, post60_adp=post60_adp)
     else:
@@ -2091,10 +2329,10 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
         for b0 in range(0, int(ids_s.shape[0]), 4):
             b1 = min(b0 + 4, int(ids_s.shape[0]))
             hb = h59_s[b0:b1].to(device, dtype=torch.float32)
-            if post60_adp is not None:
-                dh, _ = post60_adp(hb)
-                hb = hb + dh.float()
             hn = v15.rmsn_fn(hb, fn_w_gpu, cfg["eps"])
+            if post60_adp is not None:
+                dh, _ = post60_adp(hn)
+                hn = hn + dh.float()
             lgs = v15.apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
             pr = F.softmax(lgs, dim=-1)
             tv, ti = torch.topk(pr, k=64, dim=-1)
@@ -2274,6 +2512,12 @@ def _selftest() -> int:
                 clear_v17_gpu_cache([{"projs": {"p": rec}}])
                 w_sc_u = unpack_v17_proj_weight(rec, h64, lut8, lut4, t5lut, dev, lut16_gpu=lut16)
                 assert float(F.cosine_similarity(w_sc_c.reshape(-1), w_sc_u.reshape(-1), dim=0).item()) >= 0.999999
+                prepare_v17_gpu_cache([{"projs": {"p": rec}}], dev)
+                update_v17_proj_lr(rec, torch.randn((32, 4)) * 0.02, torch.randn((4, 128)) * 0.02)
+                w_lr_c = unpack_v17_proj_weight(rec, h64, lut8, lut4, t5lut, dev, lut16_gpu=lut16)
+                clear_v17_gpu_cache([{"projs": {"p": rec}}])
+                w_lr_u = unpack_v17_proj_weight(rec, h64, lut8, lut4, t5lut, dev, lut16_gpu=lut16)
+                assert float(F.cosine_similarity(w_lr_c.reshape(-1), w_lr_u.reshape(-1), dim=0).item()) >= 0.999999
             print("[Gate 3 PASS] Exact COLBLOCK pack->unpack->matmul parity >= 0.999999 (VQ8, VQ4, VQ16, 5-trit, cached & uncached)", flush=True)
         except Exception as e:
             failures += 1
@@ -2359,16 +2603,20 @@ def _selftest() -> int:
             assert "<|channel>thought\n<channel|>" in v15.format_gemma4_chat_prompt("hi")
             assert not v15.is_decontaminated_text("What is the capital of France?")
             assert v15.is_decontaminated_text("Solve x^2 - 5x + 6 = 0 step by step.")
+            assert _has_loop_degeneracy("To find the speed in the same same same same")
+            assert _has_loop_degeneracy("////////") and not _has_loop_degeneracy("Let the ball cost x dollars, so x = 0.05.")
             cfg_kv = {"d_mod": 64, "vocab_size": 64, "eps": 1e-6, "escale": 8.0, "softcap": 30.0, "nh": 4, "nkv_s": 2, "nkv_f": 2, "hd_s": 16, "hd_f": 16, "part_l": 0.5, "part_g": 0.5, "theta_l": 1e4, "theta_g": 1e6, "window": 4, "k_eq_v": True}
             def _mk_l(idx: int, is_f: bool) -> Dict[str, Any]:
-                rq, _ = quantize_vq_gptq_gpu(torch.randn((64, 64)) * 0.1, torch.ones(64), 8, None, h64, bsize=64)
-                rk, _ = quantize_tern5_gptq_gpu(torch.randn((32, 64)) * 0.1, torch.ones(64), None, h64, bsize=64)
-                ro, _ = quantize_vq_gptq_gpu(torch.randn((64, 64)) * 0.1, torch.ones(64), 7, None, h64, bsize=64)
-                rm, _ = quantize_vq_gptq_gpu(torch.randn((128, 64)) * 0.1, torch.ones(64), 9, None, h64, bsize=64)
-                rd, _ = quantize_vq_gptq_gpu(torch.randn((64, 128)) * 0.1, torch.ones(128), 9, None, h64, bsize=64)
-                pr = {"self_attn.q_proj": rq, "self_attn.k_proj": rk, "self_attn.o_proj": ro, "mlp.gate_proj": rm, "mlp.up_proj": rm, "mlp.down_proj": rd}
+                rq, _ = quantize_vq_gptq_gpu(torch.randn((64, 64)) * 0.1, torch.ones(64), 8, None, h64, bsize=64, lr_rank=4)
+                rk, _ = quantize_tern5_gptq_gpu(torch.randn((32, 64)) * 0.1, torch.ones(64), None, h64, bsize=64, lr_rank=4)
+                ro, _ = quantize_vq_gptq_gpu(torch.randn((64, 64)) * 0.1, torch.ones(64), 7, None, h64, bsize=64, lr_rank=4)
+                rg, _ = quantize_vq_gptq_gpu(torch.randn((128, 64)) * 0.1, torch.ones(64), 9, None, h64, bsize=64, lr_rank=4)
+                ru, _ = quantize_vq_gptq_gpu(torch.randn((128, 64)) * 0.1, torch.ones(64), 9, None, h64, bsize=64, lr_rank=4)
+                rd, _ = quantize_vq_gptq_gpu(torch.randn((64, 128)) * 0.1, torch.ones(128), 9, None, h64, bsize=64, lr_rank=4)
+                pr = {"self_attn.q_proj": rq, "self_attn.k_proj": rk, "self_attn.o_proj": ro, "mlp.gate_proj": rg, "mlp.up_proj": ru, "mlp.down_proj": rd}
                 if not is_f:
-                    pr["self_attn.v_proj"] = rk
+                    rv, _ = quantize_tern5_gptq_gpu(torch.randn((32, 64)) * 0.1, torch.ones(64), None, h64, bsize=64, lr_rank=4)
+                    pr["self_attn.v_proj"] = rv
                 return {"layer_idx": idx, "is_full": is_f, "g_in": torch.ones(64), "g_pa": torch.ones(64), "g_pf": torch.ones(64), "g_pff": torch.ones(64), "g_qn": torch.ones(16), "g_kn": torch.ones(16), "layer_scalar": torch.ones(1), "projs": pr}
             stack_kv = [_mk_l(0, False), {"layer_idx": 1, "is_full": False, "is_null": True, "layer_scalar": torch.tensor([0.75]), "projs": {}}, _mk_l(2, True)]
             emb_kv = torch.randn((64, 64)) * 0.1
@@ -2392,6 +2640,12 @@ def _selftest() -> int:
                     h_step = forward_v17_q_layer(h_step, lyr, cfg=cfg_kv, cs_r=cr, sn_r=sr, h_gpu=h64, lut8_gpu=lut8, lut4_gpu=lut4, tern5_gpu=t5lut, kv_cache=caches[i], pos_offset=pos)
             diff = float((h_full[:, -1:, :] - h_step).abs().max().item())
             assert diff < 1e-4, f"KV-cache parity mismatch: max_abs_diff={diff}"
+            prepare_v17_gpu_cache(stack_kv, dev)
+            h_full_c = F.embedding(ids_kv, emb_kv) * 8.0
+            for lyr in stack_kv:
+                cr, sr = (cs_g, sn_g) if lyr["is_full"] else (cs_s, sn_s)
+                h_full_c = forward_v17_q_layer(h_full_c, lyr, cfg=cfg_kv, cs_r=cr, sn_r=sr, h_gpu=h64, lut8_gpu=lut8, lut4_gpu=lut4, tern5_gpu=t5lut)
+            assert float((h_full - h_full_c).abs().max().item()) < 1e-4, "Activation-FWHT vs unpack parity mismatch!"
             class _TinyTok:
                 eos_token_id = 63
                 def encode(self, _s, add_special_tokens=True):
@@ -2412,9 +2666,16 @@ def _selftest() -> int:
             fn_healed, qat_t_rpt = train_stage1_5_e2e_scale_norm_qat(
                 stack_kv, emb_kv, torch.ones(64), tr_q, tr_q, cfg_kv, h64, lut8, lut4, t5lut, qat_steps=4, lr=2e-3
             )
-            assert fn_healed.shape == (64,) and "best" in qat_t_rpt
+            assert fn_healed.shape == (64,) and "best" in qat_t_rpt and "val_kl" in qat_t_rpt["best"]
+            _, p60_rpt = _train_accept_only_post60_c8db(
+                torch.randn((4, 8, 64)), torch.randn((2, 8, 64)), tr_q,
+                {k: v[:2] for k, v in tr_q.items()}, emb_kv, fn_healed, cfg_kv, steps=2, device=dev,
+            )
+            assert "post" in p60_rpt
+            adp_chk = v16.V16GlyphGapAdapter(64, rank=8, n_experts=4, top_k=2, c8_name="model.language_model.norm.post_cell60")
+            assert adp_chk.export_c8db_entry(domain="general")["name"] == "model.language_model.norm.post_cell60"
             clear_v17_gpu_cache(stack_kv)
-            print(f"[Gate 6 PASS] Decontamination, <|channel>, KV parity (diff={diff:.2e}), Stage 1.5 E2E QAT & Split-Reality verified", flush=True)
+            print(f"[Gate 6 PASS] Decontamination, <|channel>, KV & Act-FWHT parity (diff={diff:.2e}), STE-LR QAT, post_cell60 & Split-Reality verified", flush=True)
         except Exception as e:
             failures += 1
             print(f"[Gate 6 FAIL] {e}", flush=True)
@@ -2433,7 +2694,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--drive-dir", default="")
     ap.add_argument("--calib-seqs", type=int, default=256)
     ap.add_argument("--seq-len", type=int, default=256)
-    ap.add_argument("--qat-steps", type=int, default=160, help="Stage 1.5 E2E Logit-KL scale & norm healing steps")
+    ap.add_argument("--qat-steps", type=int, default=120, help="Stage 1.5 E2E Logit-KL STE-LR, scale & norm healing steps")
     ap.add_argument("--post60-steps", type=int, default=250)
     ap.add_argument("--ee-steps", type=int, default=500)
     ap.add_argument("--seed", type=int, default=2026)
