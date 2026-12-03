@@ -187,7 +187,10 @@ def pack_vision_tower_hybrid(
     from transformers.models.gemma4.modeling_gemma4 import Gemma4MultimodalEmbedder, Gemma4VisionModel
 
     t0 = time.time()
-    snap_dir = Path(snapshot_download(teacher_id, local_files_only=True))
+    try:
+        snap_dir = Path(snapshot_download(teacher_id, allow_patterns=["*.safetensors", "*.json"], local_files_only=True))
+    except Exception:
+        snap_dir = Path(snapshot_download(teacher_id, allow_patterns=["*.safetensors", "*.json"]))
     key_map = load_key_map_fn(snap_dir)
     in_k = "model.vision_tower.patch_embedder.input_proj.weight"
     if in_k not in key_map and (in_k + "_packed") not in key_map:
@@ -231,9 +234,15 @@ def pack_vision_tower_hybrid(
         base_qsd[fix_k] = wr_f
         base_mats.append({"name": fix_k, "do": int(ref_sd[fix_k].shape[0]), "di": int(ref_sd[fix_k].shape[1]), "bsize": 64, "n_bits": 8, "is_asym": False, "is_cb": False, "has_fwht": True, "pbytes": pb_f, "inv_s": None, "lr_tuple": None})
 
-    full_cfg = AutoConfig.from_pretrained(str(snap_dir), local_files_only=True)
+    try:
+        full_cfg = AutoConfig.from_pretrained(str(snap_dir), local_files_only=True)
+    except Exception:
+        full_cfg = AutoConfig.from_pretrained(teacher_id)
     full_cfg.vision_config._attn_implementation = "sdpa"
-    img_proc = Gemma4ImageProcessor.from_pretrained(str(snap_dir), local_files_only=True)
+    try:
+        img_proc = Gemma4ImageProcessor.from_pretrained(str(snap_dir), local_files_only=True)
+    except Exception:
+        img_proc = Gemma4ImageProcessor.from_pretrained(teacher_id)
     eval_frames = []
     for idx in range(2):
         im = Image.new("RGB", (672, 672), (245, 248, 252))
