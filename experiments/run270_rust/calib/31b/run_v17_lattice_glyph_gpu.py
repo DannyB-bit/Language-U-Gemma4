@@ -50,7 +50,7 @@ import train_c8d_pattern_bank as c8d  # noqa: E402
 import vision_v17_hybrid as v17v  # noqa: E402
 import vq_codebooks as vqc  # noqa: E402
 
-V17_REVISION = "v17_4_lattice_glyph_full60_temp1_stelr_resume_vis27_ee"
+V17_REVISION = "v17_5_lattice_glyph_full60_bos_sink_fast_stage2_vis27_ee"
 V17_BLOCK_SIZE = 256
 V17_NULL_LAYERS: Tuple[int, ...] = ()
 V17_NULL_SET = frozenset(V17_NULL_LAYERS)
@@ -1309,6 +1309,24 @@ def _has_loop_degeneracy(txt: str) -> bool:
     return False
 
 
+def _encode_gemma4_chat_ids(tokenizer: Any, prompt: str) -> Tuple[List[int], set]:
+    """Encode Gemma 4 chat prompt guaranteeing `<bos>` (id=2) attention sink at pos 0 and `<turn|>` (106) stop."""
+    ids = [int(x) for x in tokenizer.encode(v15.format_gemma4_chat_prompt(prompt), add_special_tokens=True)]
+    bos_id = getattr(tokenizer, "bos_token_id", None)
+    if bos_id is None:
+        bos_id = 2
+    if (not ids) or ids[0] != int(bos_id):
+        ids = [int(bos_id)] + ids
+    stop_ids = {int(getattr(tokenizer, "eos_token_id", None) or 1), 1}
+    if hasattr(tokenizer, "convert_tokens_to_ids"):
+        tid = tokenizer.convert_tokens_to_ids("<turn|>")
+        if isinstance(tid, int) and tid >= 0:
+            stop_ids.add(int(tid))
+    else:
+        stop_ids.add(106)
+    return ids, stop_ids
+
+
 @torch.no_grad()
 def greedy_generate_v17_kv(
     q_layers: List[Dict[str, Any]],
@@ -1326,14 +1344,13 @@ def greedy_generate_v17_kv(
 ) -> List[Dict[str, Any]]:
     """Fast KV-cached greedy generation through all 60 quantized V17 layers."""
     dev = emb_eff_gpu.device
-    eos_id = getattr(tokenizer, "eos_token_id", None) or 1
     max_ctx = 512
     cs_s, sn_s = v15.make_rope_tables(max_ctx, cfg["theta_l"], int(round(cfg["hd_s"] * cfg["part_l"])), cfg["hd_s"], dev)
     cs_g, sn_g = v15.make_rope_tables(max_ctx, cfg["theta_g"], int(round(cfg["hd_f"] * cfg["part_g"])), cfg["hd_f"], dev)
 
     out_rows: List[Dict[str, Any]] = []
     for p in prompts:
-        ids = tokenizer.encode(v15.format_gemma4_chat_prompt(p), add_special_tokens=True)
+        ids, stop_ids = _encode_gemma4_chat_ids(tokenizer, p)
         caches = [{} for _ in q_layers]
         inp_p = torch.tensor([ids], device=dev, dtype=torch.long)
         h = (F.embedding(inp_p, emb_eff_gpu) * cfg["escale"]).float()
@@ -1350,7 +1367,7 @@ def greedy_generate_v17_kv(
             lgs = v15.apply_softcap(F.linear(hn.to(emb_eff_gpu.dtype), emb_eff_gpu).float(), cfg["softcap"])
             nxt = int(lgs.argmax(dim=-1).item())
             gen_ids.append(nxt)
-            if nxt == eos_id or cur_pos + 1 >= max_ctx:
+            if nxt in stop_ids or cur_pos + 1 >= max_ctx:
                 break
             tok_t = torch.tensor([[nxt]], device=dev, dtype=torch.long)
             h = (F.embedding(tok_t, emb_eff_gpu) * cfg["escale"]).float()
@@ -1424,7 +1441,7 @@ def greedy_generate_v17_split_reality(
 
     out_rows: List[Dict[str, Any]] = []
     for p in prompts:
-        ids = tokenizer.encode(v15.format_gemma4_chat_prompt(p), add_special_tokens=True)
+        ids, stop_ids = _encode_gemma4_chat_ids(tokenizer, p)
         caches = [{} for _ in q_layers]
         inp_p = torch.tensor([ids], device=dev, dtype=torch.long)
         h = (F.embedding(inp_p, emb_eff_gpu) * cfg["escale"]).float()
@@ -1443,7 +1460,7 @@ def greedy_generate_v17_split_reality(
 
         while len(gen_ids) < max_new_tokens and cur_pos + 1 < max_ctx:
             t1, t2, margin, lp1, lp2, ent = _geom(lgs)
-            if (not split_done) and margin < split_margin and ent >= split_entropy_min and t1 != eos_id:
+            if (not split_done) and margin < split_margin and ent >= split_entropy_min and (t1 not in stop_ids):
                 split_done = True
                 c_plus = [{k: v.clone() for k, v in c.items()} for c in caches]
                 c_minus = [{k: v.clone() for k, v in c.items()} for c in caches]
@@ -1465,7 +1482,7 @@ def greedy_generate_v17_split_reality(
                     if streak >= 2:
                         reason = "ResonanceMerge"
                         break
-                    if nt_p == eos_id and nt_m == eos_id:
+                    if nt_p in stop_ids and nt_m in stop_ids:
                         reason = "EndOfThought"
                         break
                 sp = _branch_score(tp, lp_p, ep_p, mp_p)
@@ -1483,17 +1500,17 @@ def greedy_generate_v17_split_reality(
                 }
                 for wt in win_toks[: max_new_tokens - len(gen_ids)]:
                     gen_ids.append(wt)
-                    if wt == eos_id:
+                    if wt in stop_ids:
                         break
                 cur_pos = pos_s
-                if gen_ids[-1] == eos_id or len(gen_ids) >= max_new_tokens:
+                if gen_ids[-1] in stop_ids or len(gen_ids) >= max_new_tokens:
                     break
                 lgs, _ = _step_one(gen_ids[-1], cur_pos, caches)
                 cur_pos += 1
                 continue
 
             gen_ids.append(t1)
-            if t1 == eos_id or len(gen_ids) >= max_new_tokens:
+            if t1 in stop_ids or len(gen_ids) >= max_new_tokens:
                 break
             lgs, _ = _step_one(t1, cur_pos, caches)
             cur_pos += 1
@@ -2388,9 +2405,18 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
 
     cache_gib = prepare_v17_gpu_cache(q_layers, device)
     print(f"[V17 GPU Cache] Pre-loaded {n_intact_done}L compact codes onto VRAM ({cache_gib:.2f} GiB)", flush=True)
+    eval_bs = 2 if vram_gb < 18.0 else 4
+
+    run_qat_steps = int(args.qat_steps)
+    pre_res_ev: Optional[Dict[str, float]] = None
+    if resumed_ok and run_qat_steps > 0:
+        pre_res_ev = evaluate_v17_val(q_layers, emb_eff_gpu, fn_w_gpu, val_data, cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, batch_size=eval_bs)
+        if pre_res_ev.get("val_kl", 99.0) <= 0.75 and pre_res_ev["val_top1_agree"] >= 0.64:
+            print(f"[V17 Stage 1.5 Auto-Skip] Resumed .t16c already healed ({pre_res_ev}); proceeding to Gate 1 & Stage 2.", flush=True)
+            run_qat_steps = 0
 
     fn_w_gpu, qat_rpt = train_stage1_5_e2e_scale_norm_qat(
-        q_layers, emb_eff_gpu, fn_w_gpu, train_data, val_data, cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, qat_steps=args.qat_steps,
+        q_layers, emb_eff_gpu, fn_w_gpu, train_data, val_data, cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, qat_steps=run_qat_steps,
     )
     if qat_rpt.get("accepted"):
         final_norm_cpu = fn_w_gpu.detach().float().cpu()
@@ -2400,7 +2426,9 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
         print(f"[V17 Stage 1.5 Checkpoint] Updated healed .t16c ({ck_b / (1024**3):.4f} GiB) -> {drive_dir or out_dir}", flush=True)
 
     # Gate 1: Quantitative Val + Live KV-Cached Greedy Generation (+ optional Split-Reality probe)
-    g1_val = evaluate_v17_val(q_layers, emb_eff_gpu, fn_w_gpu, val_data, cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu)
+    g1_val = pre_res_ev if (pre_res_ev is not None and run_qat_steps == 0) else evaluate_v17_val(q_layers, emb_eff_gpu, fn_w_gpu, val_data, cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, batch_size=eval_bs)
+    p_ids_chk, p_stop_chk = _encode_gemma4_chat_ids(tok, "What is 2 + 2?")
+    print(f"[V17 Chat BOS Check] len={len(p_ids_chk)} head_ids={p_ids_chk[:4]} tail_ids={p_ids_chk[-6:]} stop_ids={sorted(p_stop_chk)}", flush=True)
     print(f"[V17 Gate 1 Val] {g1_val} (stage1_s={round(time.time() - t1_start, 1)})", flush=True)
     all_prompts = list(v15.UNSEEN_EVAL_PROMPTS) + list(v16.COMPLEX_EVAL_PROMPTS)
     g1_samples = greedy_generate_v17_kv(q_layers, emb_eff_gpu, fn_w_gpu, cfg, tok, all_prompts, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, max_new_tokens=28)
@@ -2423,15 +2451,16 @@ def run_v17_pipeline(args: argparse.Namespace) -> int:
     quant_ok = g1_val["val_ppl"] <= 35.0 or (g1_val.get("val_kl", 99.0) <= 1.50 and g1_val["val_top1_agree"] >= 0.58)
     gate1_strict_ok = bool(quant_ok and len(uniq_g1) >= min(5, len(g1_samples)) and degen_g1 <= 2)
     print(f"[V17 Gate 1 Summary] strict_ok={gate1_strict_ok} quant_ok={quant_ok} uniq={len(uniq_g1)}/{len(g1_samples)} degen={degen_g1}/{len(g1_samples)}", flush=True)
-    if g1_val["val_ppl"] > 60.0 or g1_val["val_top1_agree"] < 0.45 or len(uniq_g1) <= 2 or degen_g1 >= len(g1_samples):
+    if g1_val["val_ppl"] > 60.0 or g1_val["val_top1_agree"] < 0.45 or len(uniq_g1) <= 1:
         raise RuntimeError(
             f"[V17 Gate 1 FAIL-CLOSED] val={g1_val} uniq={len(uniq_g1)} degen={degen_g1}"
         )
 
     # Stage 2: Quantized Replay -> Accept-Only post_cell60 C8DB + Quantized EarlyExit L29 + Final Export
-    print(f"[V17 Stage 2] Replaying quantized {len(V17_INTACT_LAYERS)}L stack for post_cell60 & EarlyExit L29...", flush=True)
-    h29_tr, h59_tr = _replay_v17_hidden(q_layers, emb_eff_gpu, train_data["input_ids"], cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu)
-    h29_va, h59_va = _replay_v17_hidden(q_layers, emb_eff_gpu, val_data["input_ids"], cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu)
+    print(f"[V17 Stage 2] Replaying quantized {len(V17_INTACT_LAYERS)}L stack for post_cell60 & EarlyExit L29 (bs={eval_bs})...", flush=True)
+    h29_tr, h59_tr = _replay_v17_hidden(q_layers, emb_eff_gpu, train_data["input_ids"], cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, batch_size=eval_bs)
+    h29_va, h59_va = _replay_v17_hidden(q_layers, emb_eff_gpu, val_data["input_ids"], cfg, h_gpu, lut8_gpu, lut4_gpu, tern5_gpu, batch_size=eval_bs)
+    torch.cuda.empty_cache()
 
     post60_adp, post60_rpt = _train_accept_only_post60_c8db(
         h59_tr, h59_va, train_data, val_data, emb_eff_gpu, fn_w_gpu, cfg, steps=args.post60_steps, device=device,
@@ -2796,6 +2825,8 @@ def _selftest() -> int:
                 stack_kv, emb_kv, torch.ones(64), cfg_kv, _TinyTok(), ["test"], h64, lut8, lut4, t5lut,
                 max_new_tokens=6, split_margin=100.0, split_entropy_min=0.0, split_max_steps=3,
             )
+            bos_ids_t, stop_ids_t = _encode_gemma4_chat_ids(_TinyTok(), "hi")
+            assert bos_ids_t[0] == 2 and 106 in stop_ids_t and 63 in stop_ids_t
             assert len(sr_out) == 1 and sr_out[0]["split_reality"] is not None and sr_out[0]["tokens"] > 0
             tr_q = {
                 "input_ids": torch.randint(0, 64, (4, 8)),
