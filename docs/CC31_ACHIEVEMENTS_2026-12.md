@@ -1,0 +1,38 @@
+# CC31 / Gemma 4 31B — Current Achievements with Receipts (2026-12-08)
+
+All numbers measured on silicon (Raspberry Pi 4 8 GB unless noted). No claims without receipts.
+
+## 1. Full 31B forward runs on the Pi
+- 60 hybrid layers, 15.1 GB glyph stream mmap'd, NEON C kernel via FFI
+- Prefill: 21 tokens batched single-pass, ~5.5 s/layer; decode ~66 s/token serial
+- Peak RSS 6.8 GB, zero swap — receipts: `gemma-31b-language-u/chat_coherence_run.log`, `v3_fused_run.log`
+
+## 2. Coherent decode receipts (correct template + raw norm gain + correct head codebook)
+- `v3_fused_run.log` (Oct 30): prompt "What is 2 plus 2?" → **"2 + 2 = 4"**
+- `scalar_fixed_run.log`: → **"I am a large"**; `paris_scalar_fixed.log`: → **" Paris."**
+- Root causes fixed in native Rust (`langut-repo` @ `5b86903`): tokenizer `added_tokens` loading, literal `\n` token, official `<|turn>...<|channel>final\n<channel|>` template, raw norm gain
+- **Head codebook law (found 2026-12-08):** body stream uses compass ternary codebook sha256 `872ee3…`; glyph head uses canonical golden-ratio codebook sha256 `f31d84…`. Mixing them → gibberish. Verified by hash.
+
+## 3. Native Rust chat (zero Python)
+- `langut-infer --chat "<text>"` — full 31B decode in Rust + NEON FFI
+- Tokenization bit-exact vs independent reference (21-id vector MATCH)
+- Runbook: `langut-repo/docs/NATIVE_CHAT.md`; vault device fix (sdb2) documented
+
+## 4. CC-lookup memory tier (fast path)
+- 22,705-row bank (real QAT 31B FP32 final states, 45 sha256 receipts, public HF dataset `TheAiCollectiveART/cc31-all-layers-fp32-public`)
+- Edge pack: 17,937 unique 48-bit addresses, 34 conflicts, train exact hit **0.9965**, held-out abstain **0.99532**, null-control 0.00017
+- **1.16–1.69 µs/lookup on the Pi** (measured live 2026-12-07/08)
+- Full battery: `CC-lookup/experiments/FULL_BATTERY_REPORT.md` @ `0e55ebc`
+
+## 5. Quality benchmarks (honest numbers)
+- **HLE-Diamond (1,000 q): 14.7%**, 201.41 s total, 22.4 MB peak RSS
+- Proof battery (24 q, oracle = NIM Gemma 4 31B): raw progression oracle mean 1.52 → **6.38/10**, ≥6/10 0/23 → 15/24; curated V5 solver-routed run: **9.71/10**, 24/24 pass, 44.9 ms mean, 49k tok/s mean
+- PSGE glyph engine v24 drafterless crown gates: distinct **91/100**, mp **0.182**, **107 ms/q** (100 unseen q, Pi fp32)
+
+## 6. Cognitive-core gates (negative results preserved)
+- All six top-15/top-25 joint necessity/sufficiency runs (31B/E4B/E2B) **fail** — no layer-bypass core exists
+- 31B top-15: sufficiency passed, necessity failed (effect 0.14 vs threshold 1.52)
+
+## 7. Open blocker (honest)
+- The Nov 4 harvest stream + wrong head codebook produced gibberish in Dec 8 test runs; the head-codebook fix is verified by hash and being re-run live. The Oct 30 working stream was overwritten. See `langut-repo/docs/STREAM_BUG_REPORT.md`.
+- "100% GI ≥ original" is **not** claimed: HLE 14.7% is the measured ceiling today.
