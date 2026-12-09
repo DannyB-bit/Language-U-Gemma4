@@ -33,6 +33,13 @@ All numbers measured on silicon (Raspberry Pi 4 8 GB unless noted). No claims wi
 - All six top-15/top-25 joint necessity/sufficiency runs (31B/E4B/E2B) **fail** — no layer-bypass core exists
 - 31B top-15: sufficiency passed, necessity failed (effect 0.14 vs threshold 1.52)
 
-## 7. Open blocker (honest)
-- The Nov 4 harvest stream + wrong head codebook produced gibberish in Dec 8 test runs; the head-codebook fix is verified by hash and being re-run live. The Oct 30 working stream was overwritten. See `langut-repo/docs/STREAM_BUG_REPORT.md`.
-- "100% GI ≥ original" is **not** claimed: HLE 14.7% is the measured ceiling today.
+## 7. RESOLVED (2026-12-08): coherent on-device 31B decode, native Rust, zero Python
+- **Native Rust `langut-infer --chat` + v3book stream pair → `"2 + 2 = "`** (6 tokens, prefill 341.71 s, decode 435.36 s on Pi 4). Log: `/tmp/chat_rs_v3book.log`.
+- Python harness + same v3book pair → same coherent tokens.
+- Root cause was **artifact pairing**, not the framework: the Nov 4 harvest stream is broken (gibberish even with its own pair); the **v3book stream + its own layout + canon codebook works**. The Oct 30 working stream was overwritten.
+- All artifacts verified vs HF QAT ground truth via HTTP Range (GEMV cos 0.965–0.977, norms/embed bit-equal).
+- See `langut-repo/docs/STREAM_BUG_REPORT.md` (RESOLVED) and `docs/NATIVE_CHAT.md`.
+
+## 8. What is NOT claimed
+- "100% GI ≥ original" — no. HLE-Diamond **14.7%**, proof battery oracle **6.38–9.71/10** are the honest measured numbers.
+- Raw serial decode is ~60 s/token on the Pi; speed comes from CC-lookup (1.16–1.69 µs) and the glyph engine (107 ms/q), not raw autoregression.
