@@ -175,6 +175,7 @@ def integrated_infer(prompt):
 - **Conclusion:** speculative with current drafters cannot beat serial on I/O-bound hardware. The verify pass reads the same 15 GB stream regardless of K, so acceptance must exceed ~4/8 to win — no available drafter delivers that.
 
 ### P3 — CC-bank expansion: `cc_bank_expand.py` built & committed (CC-lookup @ `96ec848`).
+- **LIVE END-TO-END RECEIPT (2026-12-10):** 2 verified pairs (2+2=4, capital of France=Paris — both from complete native 31B answer receipts) → full 31B forward → `--dump-x` final hidden → centered 48-bit address + CRC16 → inserted. **+2 inserted, 0 conflicts, 17,939 addresses / 22,707 records** (was 17,937/22,705). Lookup on expanded pack: **1.20 µs**. Report: `/tmp/cc31_edge_pack_v2/expand_report.json`, preserved in `~/rsi_receipts/2026-12-10/cc31_edge_pack_v2/`.
 - **Align-direction → CC address: 0/20 hits** — the v24 align direction does NOT land on the same CC addresses as real 31B final states. CC-lookup requires a real 31B forward. `/tmp/test_align_cc.py`.
 - **Real Tier 1 = prompt→answer cache (repeat prompts):** sha256+dict = **0.69 µs/lookup**, 24/24 self-hit on the battery. `/tmp/build_prompt_cache.py` → `/tmp/prompt_answer_cache.json`.
 
