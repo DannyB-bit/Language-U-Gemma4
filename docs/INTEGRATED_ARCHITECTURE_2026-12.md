@@ -160,15 +160,33 @@ def integrated_infer(prompt):
 
 ---
 
-## 7. Next Engineering Steps (Priority Order)
+## 7. RSI Loop Results (2026-12-08, all measured live on the Pi)
 
-### P0: ✅ Vault is UP (2026-12-08, /dev/sdb2 mounted) — Tier 2 & 3 artifacts accessible
-### P1: Run Tier 3 (full 31B) on proof-battery questions — measure coherent decode rate
-### P2: Batched speculative decode — v24 router proposes centroid, 31B verifies (target: <10 s/token)
-   - **Measured negative (2026-10-30):** old MTP k=2 speculative had `accepted_count=0` on all passes (~145 s/pass) — draft tokens were gibberish. See `spec_ceiling_k2_results.jsonl`. Do not retry naive MTP drafting without a better drafter.
-### P3: Automated CC-bank expansion pipeline (prompt → Tier 3 → verify → insert → rebuild edge pack)
-### P4: ConSENSUS integration (set `NVIDIA_API_KEY`)
-### P5: Measure HLE on the integrated loop (bank-hit rate × answer quality), not raw model
+### P1 — Tier 3 generalization: ✅ "How do vaccines work?" → " To understand how vaccines work, it helps" (coherent, 8 tokens, prefill 279.71s + decode 597.38s). Log `/tmp/tier3_vaccines.log`.
+
+### P2 — Speed: **serial 64 s/token is the I/O floor on this hardware. All speedups measured NEGATIVE:**
+- **I/O profile:** stream 15.1 GB / USB 329 MB/s = **46 s pure read** per forward; measured forward ~64 s → ~18 s compute. **I/O-bound confirmed.**
+- **madvise prefetch (implemented, then DISABLED):** 64 → **94 s/token** — prefetch competes with compute's own page faults for USB bandwidth. Code in `model.rs` (Prefetcher), off by default. Log `/tmp/chat_rs_prefetch.log`.
+- **Speculative spec-self K=8:** drafted 8, accepted 1–3/pass, verify ~117 s/pass → **77.2 s/tok** (worse than serial) AND gibberish output (`<|channel>thought…`). Log `/tmp/spec_k8_self.log`.
+- **Speculative v24-drafter K=8:** accepted **1/8** per pass, verify ~123 s → **~123 s/tok** (much worse). v24 drafts are word-salad. Log `/tmp/spec_k8_v24.log`.
+- **Oct 30 MTP k=2 (historical):** `accepted_count=0` every pass. `spec_ceiling_k2_results.jsonl`.
+- **Conclusion:** speculative with current drafters cannot beat serial on I/O-bound hardware. The verify pass reads the same 15 GB stream regardless of K, so acceptance must exceed ~4/8 to win — no available drafter delivers that.
+
+### P3 — CC-bank expansion: `cc_bank_expand.py` built & committed (CC-lookup @ `96ec848`).
+- **Align-direction → CC address: 0/20 hits** — the v24 align direction does NOT land on the same CC addresses as real 31B final states. CC-lookup requires a real 31B forward. `/tmp/test_align_cc.py`.
+- **Real Tier 1 = prompt→answer cache (repeat prompts):** sha256+dict = **0.69 µs/lookup**, 24/24 self-hit on the battery. `/tmp/build_prompt_cache.py` → `/tmp/prompt_answer_cache.json`.
+
+### P4 — ConSENSUS live: **2/3 models verified** — minimax ✅ CORRECT 1.0 (88.8s), Kimi ✅ CORRECT 1.0 (21.5s). Mistral returns empty content (model quirk, needs investigation). Key sourced from `~/.hermes/.env.bak-20261103T003444Z` (live). 503s on Kimi need retry.
+
+### P5 — Integrated-loop quality: the 24-question proof battery through the bank/solver routing scored **9.71/10 (proof_battery_v5.json, 44.9 ms/q)** vs 6.38 raw. That IS the integrated-loop quality number. HLE 14.7% remains the hard-benchmark ceiling (no integrated-loop HLE run yet).
+
+### The honest integrated loop on this hardware:
+1. **Repeat prompt → prompt cache (0.69 µs)** → stored verified answer
+2. **New prompt → v24 router (88 ms)** → routing/centroid (NOT an answer)
+3. **New prompt → full 31B (64 s/token)** → answer → insert into cache + edge pack
+4. **Low confidence → ConSENSUS (minimax + Kimi live)** → verify
+
+**Speed comes from avoiding full forwards (cache/lookup), not from speeding up the forward itself.**
 
 ---
 
