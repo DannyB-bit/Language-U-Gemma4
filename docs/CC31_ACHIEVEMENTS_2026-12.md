@@ -35,6 +35,7 @@ All numbers measured on silicon (Raspberry Pi 4 8 GB unless noted). No claims wi
 
 ## 7. RESOLVED (2026-12-08): coherent on-device 31B decode, native Rust, zero Python
 - **Native Rust `langut-infer --chat` + v3book stream pair → `"2 + 2 = "`** (6 tokens, prefill 341.71 s, decode 435.36 s on Pi 4). Log: `/tmp/chat_rs_v3book.log`.
+- **COMPLETE ANSWER RECEIPT (2026-12-10): same binary/artifacts, `--max-tokens 20` → `"2 + 2 = 4<turn|>"`** — the model emitted the correct answer **4** AND the template end-of-turn token `<turn|>` (id 106). 8 tokens, prefill 306.11 s, decode 571.39 s. Log: `/tmp/chat_rs_2plus2_full.log` (preserved in `~/rsi_receipts/2026-12-10/`). This is a full question→answer→termination cycle, not a truncated echo.
 - **Generalization receipt (2026-12-08):** same binary, NEW question "How do vaccines work?" → **`" To understand how vaccines work, it helps"`** (8 tokens, prefill 279.71 s, decode 597.38 s). Log: `/tmp/tier3_vaccines.log`. Coherent, on-topic English on an unseen question — not just arithmetic.
 - **Tier 2 honest verdict (2026-12-08):** v24 crown gates re-run live → 91/100 distinct, mp 0.182, 87.8 ms/q (PASS) but outputs are word-salad — gates measure routing diversity, not coherence. `system1_stitch.py` body-forward path is a dead end: constant glyph regardless of input (bit-identical hidden states with zero shared KV). See `INTEGRATED_ARCHITECTURE_2026-12.md`.
 - Python harness + same v3book pair → same coherent tokens.
