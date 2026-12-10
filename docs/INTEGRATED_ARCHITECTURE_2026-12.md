@@ -182,6 +182,7 @@ Four independent question→answer→termination cycles + essay, spanning arithm
 
 ### P3 — CC-bank expansion: `cc_bank_expand.py` built & committed (CC-lookup @ `96ec848`).
 - **LIVE END-TO-END RECEIPT (2026-12-10):** 2 verified pairs (2+2=4, capital of France=Paris — both from complete native 31B answer receipts) → full 31B forward → `--dump-x` final hidden → centered 48-bit address + CRC16 → inserted. **+2 inserted, 0 conflicts, 17,939 addresses / 22,707 records** (was 17,937/22,705). Lookup on expanded pack: **1.20 µs**. Report: `/tmp/cc31_edge_pack_v2/expand_report.json`, preserved in `~/rsi_receipts/2026-12-10/cc31_edge_pack_v2/`.
+- **SECOND EXPANSION (2026-12-10):** +3 more verified pairs (7×8=56, stars essay, day/night reasoning) → **+3 inserted, 0 conflicts, 17,942 addresses / 22,710 records**. Lookup **0.71 µs**. Pack: `~/rsi_receipts/2026-12-10/cc31_edge_pack_v3/`. All 5 native-31B verified answers now in the bank; the loop is closed (generate → verify → insert → serve at µs on repeat).
 - **Align-direction → CC address: 0/20 hits** — the v24 align direction does NOT land on the same CC addresses as real 31B final states. CC-lookup requires a real 31B forward. `/tmp/test_align_cc.py`.
 - **Real Tier 1 = prompt→answer cache (repeat prompts):** sha256+dict = **0.69 µs/lookup**, 24/24 self-hit on the battery. `/tmp/build_prompt_cache.py` → `/tmp/prompt_answer_cache.json`.
 
