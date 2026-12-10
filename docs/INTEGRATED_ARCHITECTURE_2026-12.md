@@ -164,6 +164,8 @@ def integrated_infer(prompt):
 
 ### P1 — Tier 3 generalization: ✅ "How do vaccines work?" → " To understand how vaccines work, it helps" (coherent, 8 tokens, prefill 279.71s + decode 597.38s). Log `/tmp/tier3_vaccines.log`.
 
+### P1b — COMPLETE ANSWER RECEIPT (2026-12-10): "What is 2 plus 2?" `--max-tokens 20` → **`"2 + 2 = 4<turn|>"`** — correct answer **4** + template end token `<turn|>` (id 106). 8 tokens, prefill 306.11s, decode 571.39s. Full question→answer→termination cycle. Log `/tmp/chat_rs_2plus2_full.log`, preserved in `~/rsi_receipts/2026-12-10/` (all /tmp receipts copied there — /tmp is not durable).
+
 ### P2 — Speed: **serial 64 s/token is the I/O floor on this hardware. All speedups measured NEGATIVE:**
 - **I/O profile:** stream 15.1 GB / USB 329 MB/s = **46 s pure read** per forward; measured forward ~64 s → ~18 s compute. **I/O-bound confirmed.**
 - **madvise prefetch (implemented, then DISABLED):** 64 → **94 s/token** — prefetch competes with compute's own page faults for USB bandwidth. Code in `model.rs` (Prefetcher), off by default. Log `/tmp/chat_rs_prefetch.log`.
