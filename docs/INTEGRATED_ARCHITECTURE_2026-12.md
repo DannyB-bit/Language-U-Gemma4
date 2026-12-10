@@ -1,5 +1,5 @@
 # Integrated Tiered Inference Architecture for Gemma 4 31B on Pi 4
-**Status:** Tier 1 & 3 working | Tier 2 needs vault artifacts | Tier 4 needs NVIDIA API
+**Status:** Tier 1 & 3 working | Tier 2 = router only (gates pass, answers gibberish) | Tier 4 needs NVIDIA API
 **Repos:** langut-repo @ `3fe007f`, Language-U-Gemma4 @ `8813346`, CC-lookup @ `352d54c`
 
 ---
@@ -13,8 +13,8 @@ The remaining gap to **"fast + ≥ original quality"** is the **integrated tiere
 | Tier | Component | Latency | Quality | Status |
 |------|-----------|---------|---------|--------|
 | 1 | **CC-lookup** (edge pack) | **1.7 µs** | 99.65% hit on covered ground | ✅ Local, working |
-| 2 | **PSGE Glyph Engine** (system1) | **~107 ms/q** | Crown gates: 91/100 distinct | ⏳ Needs vault artifacts |
-| 3 | **Full 31B Native Rust** | **~60 s/token** | Coherent, matches 31B | ✅ Working (needs vault) |
+| 2 | **PSGE v24 Glyph Router** | **~88 ms/q** | 91/100 distinct centroids; **outputs are word-salad** | ⚠️ Router only |
+| 3 | **Full 31B Native Rust** | **~60 s/token** | Coherent, matches 31B | ✅ Working (vault up) |
 | 4 | **ConSENSUS** (minimax→mistral→Kimi) | **~2 s** | External verification | ⏳ Needs NVIDIA API |
 
 ---
@@ -41,31 +41,20 @@ prompt → final hidden state (5376,) → center by train mean → sign-bit proj
 
 ---
 
-## 2. Tier 2: PSGE Glyph Engine — ⏳ NEEDS VAULT ARTIFACTS
+## 2. Tier 2: PSGE Glyph Engine — ⚠️ ROUTER ONLY, NOT COHERENT ANSWERS
 
-**Artifacts required (on `/mnt/SHE-VAULT`):**
-```
-/psge/system1_body/          # Qwen3-0.6B + LoRA adapter + glyph head
-/psge/system1_align/align_head.pt
-/psge/proposition_bank_dedup.npy + .jsonl
-/psge/bank_pca_components.npy + .mean.json
-```
+**Artifacts:** `/mnt/SHE-VAULT/psge/models/system1_devs1_gemma4_v21_trained/` (v24_runner.py)
 
-**Measured performance (crown gates, 2026-10-28, Pi fp32):**
-- Distinct: **91/100**
-- MP: **0.182**
-- Latency: **107 ms/q**
-- 100 unseen questions, **no model pass required** (drafterless v24)
+**Live re-run 2026-12-08 (Pi fp32, 100 unseen questions):**
+- DISTINCT CENTROIDS: **91/100** (gate ≥90) → PASS
+- MEAN PAIRWISE COS: **0.182** (gate <0.2) → PASS
+- LATENCY: **87.8 ms/query**, no model forward pass
 
-**How it works:**
-```
-prompt → body (Qwen3-0.6B + LoRA) → glyph (S^7 + codebook indices + scales + confidence)
-      → align_head → PCA-256 direction × V + mean → 5376-dim (31B shared space)
-      → nearest neighbor in proposition bank → render English
-      → low confidence → Tier 3
-```
+**Honest caveat (prove-first):** the crown gates measure **routing diversity**, not answer coherence. Sample outputs are word-salad ("tipped Mind menggel Revol Tea..."), not coherent answers. Single-query test: "How do vaccines work?" → centroid #47, 89 ms, gibberish tokens. "What is 2 plus 2?" → centroid #680, 81 ms, gibberish.
 
-**Vault hardware issue:** The USB 3.0 NVMe enclosure has a flaky cable/port (`usb 1-1-port1: Cannot enable`). Fix: replace cable, use powered hub, or migrate artifacts to local SSD.
+**Also found:** `system1_stitch.py` (the old body-forward path) produces a **constant glyph regardless of input** — the `Gemma4AssistantForCausalLM` with all-zero `shared_kv_states` collapses to a constant output (verified: bit-identical hidden states for different prompts). The v24 drafterless runner is the correct Tier 2; the stitch script is a dead end for inference.
+
+**Conclusion:** Tier 2 is a fast (88 ms) diverse router. Coherent answers come from **Tier 1 (bank) or Tier 3 (full 31B)**. The integrated loop should use Tier 2 only for routing/centroid selection, not as an answer generator.
 
 ---
 
@@ -173,42 +162,13 @@ def integrated_infer(prompt):
 
 ## 7. Next Engineering Steps (Priority Order)
 
-### P0: Fix Vault Hardware
-- Replace USB-C cable / use powered hub
-- Verify stable mount: `sudo mount -t ntfs3 -o ro /dev/sdX2 /mnt/SHE-VAULT`
-- **Blocker for Tiers 2 & 3 live runs**
-
-### P1: Run Tier 2 (PSGE) End-to-End
-```bash
-# With vault up:
-python3 /home/astronautshe/gemma-31b-language-u/system1_stitch.py "Why is the sky blue?"
-# Expected: ~107ms, coherent answer
-```
-
-### P2: Batched Speculative Decode (Speed Tier 3)
-**Current:** 60 s/token serial autoregression
-**Target:** <10 s/token via:
-- **Draft:** PSGE glyph engine proposes N tokens in parallel (107ms/q)
-- **Verify:** Full 31B forward only on accepted prefix
-- **Acceptance:** Exact bf16 re-rank matches draft
-
-### P3: CC-Bank Expansion Pipeline
-- Automate: prompt → Tier 2/3 → verify → insert into edge pack
-- Rebuild edge pack nightly from accumulated (address, answer) pairs
-- Target: >90% of production prompts hit Tier 1 within 1 week
-
-### P4: ConSENSUS Integration
-- Set `NVIDIA_API_KEY`
-- Test minimax → mistral → Kimi chain
-- Add to Tier 4 fallback
-
-### P5: Quality Push (HLE 14.7% → ?)
-- The tiered architecture **is** the quality improvement path:
-  - Tier 1: Perfect on covered ground
-  - Tier 2: Strong reasoning via glyph engine (crown gates passed)
-  - Tier 3: Full 31B for hard cases
-  - Tier 4: External verification for edge cases
-- Measure HLE on the integrated loop, not raw model
+### P0: ✅ Vault is UP (2026-12-08, /dev/sdb2 mounted) — Tier 2 & 3 artifacts accessible
+### P1: Run Tier 3 (full 31B) on proof-battery questions — measure coherent decode rate
+### P2: Batched speculative decode — v24 router proposes centroid, 31B verifies (target: <10 s/token)
+   - **Measured negative (2026-10-30):** old MTP k=2 speculative had `accepted_count=0` on all passes (~145 s/pass) — draft tokens were gibberish. See `spec_ceiling_k2_results.jsonl`. Do not retry naive MTP drafting without a better drafter.
+### P3: Automated CC-bank expansion pipeline (prompt → Tier 3 → verify → insert → rebuild edge pack)
+### P4: ConSENSUS integration (set `NVIDIA_API_KEY`)
+### P5: Measure HLE on the integrated loop (bank-hit rate × answer quality), not raw model
 
 ---
 
