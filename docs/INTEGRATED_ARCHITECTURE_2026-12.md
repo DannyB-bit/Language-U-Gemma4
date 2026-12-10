@@ -164,7 +164,13 @@ def integrated_infer(prompt):
 
 ### P1 — Tier 3 generalization: ✅ "How do vaccines work?" → " To understand how vaccines work, it helps" (coherent, 8 tokens, prefill 279.71s + decode 597.38s). Log `/tmp/tier3_vaccines.log`.
 
-### P1b — COMPLETE ANSWER RECEIPT (2026-12-10): "What is 2 plus 2?" `--max-tokens 20` → **`"2 + 2 = 4<turn|>"`** — correct answer **4** + template end token `<turn|>` (id 106). 8 tokens, prefill 306.11s, decode 571.39s. Full question→answer→termination cycle. Log `/tmp/chat_rs_2plus2_full.log`, preserved in `~/rsi_receipts/2026-12-10/` (all /tmp receipts copied there — /tmp is not durable).
+### P1b — COMPLETE ANSWER RECEIPTS (2026-12-10, all native Rust on Pi 4, preserved in `~/rsi_receipts/2026-12-10/`):
+- "What is 2 plus 2?" → **`"2 + 2 = 4<turn|>"`** (8 tok, prefill 306.11s / decode 571.39s)
+- "What is the capital of France?" → **`"The capital of France is Paris.<turn|>"`** (8 tok, 311.25s / 592.69s)
+- "What is 7 times 8?" → **`"7 times 8 is 56.<turn|>"`** (10 tok, 347.95s / 771.69s)
+- "Write a short essay about the stars..." → **40-token coherent essay "The Celestial Mirror"** (TTFT 382.85s / 75.3 s/tok = 0.0133 tok/s)
+- "Why do we have day and night?" → **`"the Earth is spinning."`** correct causal reasoning (25 tok, 309.03s / 74.8 s/tok)
+Four independent question→answer→termination cycles + essay, spanning arithmetic, factual, essay, reasoning. All receipts copied off /tmp (not durable).
 
 ### P2 — Speed: **serial 64 s/token is the I/O floor on this hardware. All speedups measured NEGATIVE:**
 - **I/O profile:** stream 15.1 GB / USB 329 MB/s = **46 s pure read** per forward; measured forward ~64 s → ~18 s compute. **I/O-bound confirmed.**
