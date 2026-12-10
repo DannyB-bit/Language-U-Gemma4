@@ -178,7 +178,12 @@ def integrated_infer(prompt):
 
 ### P4 — ConSENSUS live: **3/3 models verified** — minimax ✅ CORRECT 1.0 (88.8s), Kimi ✅ CORRECT 1.0 (21.5s), **Mistral ✅ CORRECT 1.0** (needed max_tokens≥1024 — reasoning model; read `reasoning_content` fallback). Fixed & committed (langut-repo @ `89f1523`). Key sourced from `~/.hermes/.env.bak-20261103T003444Z` (live).
 
-### P6 — Integrated HLE eval (2026-12-08): built `integrated_hle_eval.py` — engine answer + kalman_confidence-gated ConSENSUS verification tier (minimax+mistral+kimi, verdicts CORRECT/INCORRECT/UNCERTAIN). Slice eval running; baseline engine-only 100q reproduction first, then consensus-gated run. `/home/astronautshe/hle_diamond/integrated_hle_eval.py`.
+### P6 — Integrated HLE eval (2026-12-08, all measured live):
+- **Full-1000 engine baseline reproduced: 149/1000 = 14.9%** (matches the 14.7% report). `integrated_hle_eval.py 0 1000 0.0`.
+- **ConSENSUS verdict tier (thresh 0.7): no accuracy change** — kalman_confidence is flat (~0.72), so the gate doesn't selectively target wrong answers.
+- **ConSENSUS ANSWER tier (v2, thresh 0.9): WORSE** — [0:10] engine 7/10 vs consensus 5/10. Council answers replace some correct engine answers with wrong ones. `integrated_hle_eval_v2.py`.
+- **Cost:** ~8 min/question with the 3-model council → 1000q infeasible (~130 h). Direct NIM calls from this box also hang intermittently (known issue).
+- **Conclusion:** ConSENSUS does NOT improve HLE accuracy and is too slow. The engine alone is the best HLE path (14.9%). The integrated loop's value is **speed on covered ground (cache/lookup), not HLE quality**. Scripts committed in `hle_diamond/`.
 
 ### P7 — Storage speed analysis: P210 256GB NVMe over USB3 at 329 MB/s is near the USB3 ceiling (~400-450 MB/s real). The only real speed lever is **re-encoding the v3book stream at 92B packed (10.5 GB vs 15.1 GB → ~32 s/pass)**. Requires QAT weights (on vault) + Kaggle GPU. All other speedups measured negative.
 
