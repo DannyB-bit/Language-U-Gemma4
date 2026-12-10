@@ -43,3 +43,15 @@ All numbers measured on silicon (Raspberry Pi 4 8 GB unless noted). No claims wi
 ## 8. What is NOT claimed
 - "100% GI ≥ original" — no. HLE-Diamond **14.7%**, proof battery oracle **6.38–9.71/10** are the honest measured numbers.
 - Raw serial decode is ~60 s/token on the Pi; speed comes from CC-lookup (1.16–1.69 µs) and the glyph engine (107 ms/q), not raw autoregression.
+
+## 9. Integrated Tiered Architecture (2026-12-08)
+The full system combines four tiers, routed by confidence:
+- **Tier 1 (1.7 µs):** CC-lookup edge pack — 17,937 addresses, 99.65% hit on covered ground. Local, no vault.
+- **Tier 2 (~107 ms):** PSGE Glyph Engine (system1) — crown gates passed (91/100 distinct). Needs vault artifacts.
+- **Tier 3 (~60 s/token):** Full 31B Native Rust (`langut-infer --chat`) — coherent decode. Needs vault weights.
+- **Tier 4 (~2 s):** ConSENSUS Council (minimax → mistral → Kimi via NVIDIA NIM). Needs API key.
+
+Bank growth: every verified answer is inserted into Tier 1, expanding the 1.7µs coverage over time.
+See `langut-repo/docs/INTEGRATED_ARCHITECTURE_2026-12.md` and `Language-U-Gemma4/docs/INTEGRATED_ARCHITECTURE_2026-12.md`.
+
+**Blocker:** Vault USB drive has flaky cable/port — Tier 2 & 3 need vault mounted. Fix: replace cable, use powered hub.
