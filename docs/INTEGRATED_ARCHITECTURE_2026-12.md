@@ -176,7 +176,11 @@ def integrated_infer(prompt):
 - **Align-direction → CC address: 0/20 hits** — the v24 align direction does NOT land on the same CC addresses as real 31B final states. CC-lookup requires a real 31B forward. `/tmp/test_align_cc.py`.
 - **Real Tier 1 = prompt→answer cache (repeat prompts):** sha256+dict = **0.69 µs/lookup**, 24/24 self-hit on the battery. `/tmp/build_prompt_cache.py` → `/tmp/prompt_answer_cache.json`.
 
-### P4 — ConSENSUS live: **2/3 models verified** — minimax ✅ CORRECT 1.0 (88.8s), Kimi ✅ CORRECT 1.0 (21.5s). Mistral returns empty content (model quirk, needs investigation). Key sourced from `~/.hermes/.env.bak-20261103T003444Z` (live). 503s on Kimi need retry.
+### P4 — ConSENSUS live: **3/3 models verified** — minimax ✅ CORRECT 1.0 (88.8s), Kimi ✅ CORRECT 1.0 (21.5s), **Mistral ✅ CORRECT 1.0** (needed max_tokens≥1024 — reasoning model; read `reasoning_content` fallback). Fixed & committed (langut-repo @ `89f1523`). Key sourced from `~/.hermes/.env.bak-20261103T003444Z` (live).
+
+### P6 — Integrated HLE eval (2026-12-08): built `integrated_hle_eval.py` — engine answer + kalman_confidence-gated ConSENSUS verification tier (minimax+mistral+kimi, verdicts CORRECT/INCORRECT/UNCERTAIN). Slice eval running; baseline engine-only 100q reproduction first, then consensus-gated run. `/home/astronautshe/hle_diamond/integrated_hle_eval.py`.
+
+### P7 — Storage speed analysis: P210 256GB NVMe over USB3 at 329 MB/s is near the USB3 ceiling (~400-450 MB/s real). The only real speed lever is **re-encoding the v3book stream at 92B packed (10.5 GB vs 15.1 GB → ~32 s/pass)**. Requires QAT weights (on vault) + Kaggle GPU. All other speedups measured negative.
 
 ### P5 — Integrated-loop quality: the 24-question proof battery through the bank/solver routing scored **9.71/10 (proof_battery_v5.json, 44.9 ms/q)** vs 6.38 raw. That IS the integrated-loop quality number. HLE 14.7% remains the hard-benchmark ceiling (no integrated-loop HLE run yet).
 
