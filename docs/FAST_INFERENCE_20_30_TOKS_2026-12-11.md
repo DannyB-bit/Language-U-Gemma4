@@ -31,10 +31,21 @@ RAM (GB/s) instead of USB (329 MB/s), and 135 M MACs/token is ~5 ms of NEON comp
 That is ~1700× faster than the 31 B stream path and **lands in the 20–30 tok/s target.**
 
 ## The tiered system now
-- **Fast full inference (new prompts):** SmolLM2-135M via llama.cpp — 24 tok/s, TTFT 0.6 s.
+- **Fast full inference (new prompts):** SmolLM2-135M via llama.cpp — **24.4 tok/s, TTFT 0.61 s** ✅
 - **Memory (covered prompts):** prompt cache 0.69 µs, CC edge pack 0.71 µs.
 - **Quality fallback (hard prompts):** Gemma4-31B native Rust — correct but 0.014 tok/s.
 - **Routing:** v24 glyph router 88 ms/q.
+
+## Fast integrated router (2026-12-11, Dan's architecture: "smol + 31B CC lookup")
+`langut-repo/scripts/fast_integrated_router.py` — **Tier 0: CC-lookup first** (SQLite FTS5 over all
+22,710 bank records + 5 native verified answers, **~243 µs**, returns the verified 31B answer),
+**Tier 1: SmolLM2-135M on miss** (24 tok/s). Measured live:
+- "What is 2 plus 2?" → CC hit → `2 + 2 = 4` (2.5 ms)
+- "capital of France" → CC hit → `The capital of France is Paris.` (3.6 ms)
+- "7 times 8" → CC hit → `7 times 8 is 56.` (2.5 ms)
+- "day and night" → CC hit → `the Earth is spinning...` (2.6 ms)
+- "Explain gravity simply." → miss → SmolLM2 **23.1 tok/s**, correct gravity explanation
+Committed langut-repo @ `7a773e9`. FTS index: `~/rsi_receipts/2026-12-11/cc_bank_fts.db`.
 
 Artifacts: `~/SmolLM2-135M-Q4_K_M.gguf`, `~/Qwen3-0.6B-Q4_K_M.gguf`,
 benchmarks `/tmp/bench_smollm2.py`, `/tmp/bench2.py`, `/tmp/bench_ttft.py`.
