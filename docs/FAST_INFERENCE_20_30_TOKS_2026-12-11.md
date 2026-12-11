@@ -36,6 +36,22 @@ That is ~1700× faster than the 31 B stream path and **lands in the 20–30 tok/
 - **Quality fallback (hard prompts):** Gemma4-31B native Rust — correct but 0.014 tok/s.
 - **Routing:** v24 glyph router 88 ms/q.
 
+## Wiring the 31B cognitive cores INTO SmolLM2 (2026-12-11, Dan's ask)
+The 31B "cognitive cores" = the CC bank (22,710 captured final-state records). Wired as **RAG context**:
+`langut-repo/scripts/rag_router.py` retrieves top-3 bank records and injects them into SmolLM2's context.
+
+**Measured (live):**
+- "Why do we have day and night?" — RAG → **"The Earth rotates on its own axis"** (correct, grounded in the retrieved "Earth is spinning" record). PLAIN SmolLM2 → "our brains and bodies are wired" (WRONG). **RAG fixes conceptual answers.**
+- "Why is the sky blue?" — RAG → correct Rayleigh scattering, 25.1 tok/s.
+- "What is 7 times 8?" — RAG retrieved "56" but SmolLM2 answered **"48"** — the 135 M model **overrides exact facts**. Honest negative.
+
+**Final architecture (committed langut-repo @ `15a2df7`):**
+1. **CC-lookup first** → exact verified 31B answers (µs–ms). Exact facts NEVER go through SmolLM2 (avoids the override problem).
+2. **Miss → RAG-grounded SmolLM2** (~25 tok/s) for new conceptual questions.
+3. **31B native Rust** on demand as verifier/quality fallback.
+
+Verified live: 7×8 → CC "56"; day/night → CC "Earth spinning"; gravity → SmolLM2 25.2 tok/s correct.
+
 ## Fast integrated router (2026-12-11, Dan's architecture: "smol + 31B CC lookup")
 `langut-repo/scripts/fast_integrated_router.py` — **Tier 0: CC-lookup first** (SQLite FTS5 over all
 22,710 bank records + 5 native verified answers, **~243 µs**, returns the verified 31B answer),
