@@ -52,6 +52,18 @@ The 31B "cognitive cores" = the CC bank (22,710 captured final-state records). W
 
 Verified live: 7×8 → CC "56"; day/night → CC "Earth spinning"; gravity → SmolLM2 25.2 tok/s correct.
 
+## The fully-wired Cognitive Loop (2026-12-11, committed langut-repo @ `7fcd89e`)
+`scripts/cognitive_loop.py` — one entry point, correct routing + self-growing memory:
+1. **CC-lookup** (FTS5, ~250 µs) → exact verified answer, returned directly (exact facts never pass through SmolLM2).
+2. **Miss → RAG-SmolLM2** (retrieve top-3 bank records, ground generation, ~25 tok/s).
+3. **Verify gate** (fail-closed: too-short / refusal / repetitive answers rejected).
+4. **Write-back**: verified answers are inserted into the bank (prompt+answer) → next time it's an instant CC hit.
+5. 31B native Rust available on demand as verifier.
+
+**Proven live:** "Explain gravity simply." 1st call → SmolLM2 25.9 tok/s, verified, **wrote back**; 2nd call → **CC hit in 1.77 ms** with the same answer. The memory grows itself.
+
+**Correctness laws enforced:** exact facts from CC only; only gate-passing answers written back; FTS5 insert transactional; every decision logged to `cognitive_loop.jsonl`.
+
 ## Fast integrated router (2026-12-11, Dan's architecture: "smol + 31B CC lookup")
 `langut-repo/scripts/fast_integrated_router.py` — **Tier 0: CC-lookup first** (SQLite FTS5 over all
 22,710 bank records + 5 native verified answers, **~243 µs**, returns the verified 31B answer),
